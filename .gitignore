@@ -1,0 +1,6 @@
+# 本地敏感文件与运行时数据
+.env
+data/
+backups/
+nginx/certs/*
+!nginx/certs/.gitkeep

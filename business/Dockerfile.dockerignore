@@ -1,0 +1,8 @@
+# 构建上下文是 goim-all 根目录，只放行 goim-business 源码
+*
+!goim-business/
+
+goim-business/.git
+goim-business/bin
+goim-business/.screenshots
+goim-business/.trae

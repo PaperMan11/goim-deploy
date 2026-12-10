@@ -1,0 +1,11 @@
+# 构建上下文是 goim-all 根目录，只放行 goim 源码与本目录的 Dockerfile/配置
+*
+!goim/
+!goim-deploy/goim/
+
+# 排除与构建无关的大目录
+goim/.git
+goim/bin
+goim/.idea
+goim/.screenshots
+goim/.trae-html-share-packages

@@ -1,0 +1,21 @@
+# 构建上下文是 goim-all 根目录：只放行前端、SDK 与 wasm 源码
+*
+!goim-web-chat/
+!goim-sdk-js/
+!goim-sdk-core/
+
+# 排除依赖与构建产物，避免上传超大上下文
+goim-web-chat/node_modules
+goim-web-chat/dist
+goim-web-chat/.git
+goim-web-chat/.screenshots
+goim-web-chat/public/wasm
+goim-sdk-js/node_modules
+goim-sdk-js/dist
+goim-sdk-js/wasm
+goim-sdk-js/.git
+goim-sdk-js/.screenshots
+goim-sdk-core/.git
+goim-sdk-core/dist
+goim-sdk-core/.screenshots
+goim-sdk-core/.trae-html-share-packages

@@ -1,0 +1,613 @@
+# goim 单机生产编排：nginx + 12 个 goim 进程 + 2 个 business 进程 + 6 个中间件
+# 依赖同目录 .env（由 scripts/init-env.sh 生成），所有密码/密钥均从环境变量注入。
+# 构建上下文统一为上游仓库根目录（..），Dockerfile 位于本部署目录内。
+
+name: goim
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-healthcheck: &default-healthcheck
+  interval: 15s
+  timeout: 5s
+  retries: 6
+  start_period: 30s
+
+# goim 进程共用的配置变量：entrypoint 用 envsubst 渲染模板
+x-goim-env: &goim-env
+  REDIS_ADDR: redis:6379
+  REDIS_PASSWORD: ${REDIS_PASSWORD}
+  MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
+  ETCD_ADDR: etcd:2379
+  KAFKA_BROKERS: kafka:9092
+  S3_ENDPOINT: ${FILES_ORIGIN}
+  S3_PUBLIC_ENDPOINT: ${FILES_ORIGIN}
+  S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+  S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+  S3_BUCKET: ${MINIO_BUCKET_IM}
+  ADMIN_SECRET: ${ADMIN_SECRET}
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+
+x-goim-build: &goim-build
+  context: ..
+  dockerfile: goim-deploy/goim/Dockerfile
+
+x-goim-service: &goim-service
+  image: goim-server:latest
+  restart: unless-stopped
+  logging: *default-logging
+  networks:
+    - goim
+  environment: *goim-env
+
+# business 三个进程（api / cron / migrate）共用镜像与环境
+x-biz-build: &biz-build
+  context: ..
+  dockerfile: goim-deploy/business/Dockerfile
+
+x-biz-env: &biz-env
+  GOIM_BIZ_MYSQL__DSN: ${MYSQL_USER}:${MYSQL_PASSWORD}@tcp(mysql:3306)/${MYSQL_DATABASE}?charset=utf8mb4&parseTime=True&loc=UTC
+  GOIM_BIZ_REDIS__ADDR: redis:6379
+  GOIM_BIZ_REDIS__PASSWORD: ${REDIS_PASSWORD}
+  GOIM_BIZ_AUTH__JWT_SECRET: ${BIZ_JWT_SECRET}
+  GOIM_BIZ_SERVER__TRUSTED_PROXIES: 172.28.0.0/16
+  GOIM_BIZ_IM__BASE_URL: http://im-api:18880
+  GOIM_BIZ_IM__API_BASE_URL: ${CHAT_ORIGIN}/api/v1
+  GOIM_BIZ_IM__WS_URL: wss://${CHAT_DOMAIN}/ws
+  GOIM_BIZ_IM__ADMIN_USER_ID: ${IM_ADMIN_USER_ID}
+  GOIM_BIZ_IM__ADMIN_SECRET: ${ADMIN_SECRET}
+  GOIM_BIZ_STORAGE__ENDPOINT: ${FILES_ORIGIN}
+  GOIM_BIZ_STORAGE__PUBLIC_ENDPOINT: ${FILES_ORIGIN}
+  GOIM_BIZ_STORAGE__ACCESS_KEY: ${MINIO_ROOT_USER}
+  GOIM_BIZ_STORAGE__SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+  GOIM_BIZ_STORAGE__BUCKET: ${MINIO_BUCKET_BIZ}
+
+services:
+  # ---------------------------------------------------------------------------
+  # 中间件
+  # ---------------------------------------------------------------------------
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.21
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 192m
+    mem_reservation: 64m
+    cpus: 0.5
+    entrypoint: ["/usr/local/bin/etcd"]
+    command:
+      - --name=etcd0
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd:2380
+      - --initial-cluster=etcd0=http://etcd:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=goim-etcd
+    volumes:
+      - ${DATA_DIR:-./data}/etcd:/etcd-data
+    healthcheck:
+      test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
+      <<: *default-healthcheck
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 320m
+    mem_reservation: 128m
+    cpus: 0.5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD}
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --appendonly
+      - "yes"
+    volumes:
+      - ${DATA_DIR:-./data}/redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      <<: *default-healthcheck
+
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 1200m
+    mem_reservation: 512m
+    cpus: 1.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
+    command: ["--wiredTigerCacheSizeGB", "0.5", "--bind_ip_all"]
+    volumes:
+      - ${DATA_DIR:-./data}/mongo:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --host 127.0.0.1 --username \"$$MONGO_INITDB_ROOT_USERNAME\" --password \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval 'db.adminCommand({ping:1}).ok' | grep -q 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 768m
+    mem_reservation: 384m
+    cpus: 1.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --innodb-buffer-pool-size=256M
+      - --max-connections=100
+      - --performance-schema=OFF
+    volumes:
+      - ${DATA_DIR:-./data}/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  kafka:
+    image: apache/kafka:3.8.0
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    # 以 root 运行，避免绑定目录属主与镜像内 appuser 不一致导致无法写日志段
+    user: "0:0"
+    mem_limit: 1536m
+    mem_reservation: 768m
+    cpus: 1.0
+    environment:
+      # 固定 KRaft 集群 ID，避免每次重建生成新 ID（值为 Kafka 文档示例中的合法 base64 UUID）
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: "1"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_LOG_RETENTION_HOURS: "72"
+      KAFKA_LOG_SEGMENT_BYTES: "268435456"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    volumes:
+      - ${DATA_DIR:-./data}/kafka:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092 >/dev/null 2>&1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 384m
+    mem_reservation: 128m
+    cpus: 0.5
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command: ["server", "/data", "--console-address", ":9001"]
+    volumes:
+      - ${DATA_DIR:-./data}/minio:/data
+    ports:
+      # 控制台只绑本机回环，公网不可达；需要时用 SSH 隧道访问
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # 一次性初始化：Kafka topic 预建
+  kafka-init:
+    image: apache/kafka:3.8.0
+    logging: *default-logging
+    networks: [goim]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for t in msg-transfer-topic msg-persist-topic msg-push-topic msg-offline-push-topic; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+            --create --if-not-exists --topic "$$t" --partitions 1 --replication-factor 1
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+
+  # MinIO 初始化：minio/mc 镜像没有 shell，所以每条命令单独一个一次性服务，
+  # 通过 MC_HOST_local 注入访问凭证。
+  minio-init:
+    image: minio/mc:latest
+    logging: *default-logging
+    networks: [goim]
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
+    command: ["mb", "--ignore-existing", "local/${MINIO_BUCKET_IM}", "local/${MINIO_BUCKET_BIZ}"]
+
+  # public/ 前缀匿名可读：头像等稳定地址直接走 PublicEndpoint
+  minio-public-im:
+    image: minio/mc:latest
+    logging: *default-logging
+    networks: [goim]
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    restart: "no"
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
+    command: ["anonymous", "set", "download", "local/${MINIO_BUCKET_IM}/public"]
+
+  minio-public-biz:
+    image: minio/mc:latest
+    logging: *default-logging
+    networks: [goim]
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    restart: "no"
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
+    command: ["anonymous", "set", "download", "local/${MINIO_BUCKET_BIZ}/public"]
+
+  # ---------------------------------------------------------------------------
+  # goim RPC（7 个）
+  # ---------------------------------------------------------------------------
+  auth-rpc:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: auth-rpc
+    mem_limit: 160m
+    mem_reservation: 48m
+    cpus: 0.25
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:28010/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  conversation-rpc:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: conversation-rpc
+    mem_limit: 160m
+    mem_reservation: 48m
+    cpus: 0.25
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:28020/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  group-rpc:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: group-rpc
+    mem_limit: 160m
+    mem_reservation: 48m
+    cpus: 0.25
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:28030/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  msg-rpc:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: msg-rpc
+    mem_limit: 160m
+    mem_reservation: 48m
+    cpus: 0.25
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:28040/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  relation-rpc:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: relation-rpc
+    mem_limit: 160m
+    mem_reservation: 48m
+    cpus: 0.25
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:28050/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  user-rpc:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: user-rpc
+    mem_limit: 160m
+    mem_reservation: 48m
+    cpus: 0.25
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:28060/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  third-rpc:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: third-rpc
+    mem_limit: 160m
+    mem_reservation: 48m
+    cpus: 0.25
+    depends_on:
+      etcd: {condition: service_healthy}
+      minio-init: {condition: service_completed_successfully}
+      minio-public-im: {condition: service_completed_successfully}
+    extra_hosts:
+      - "${FILES_HOST}:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:28070/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  # ---------------------------------------------------------------------------
+  # goim 消费者 / 定时任务 / API / 网关
+  # ---------------------------------------------------------------------------
+  msgtransfer:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: im-msgtransfer
+    mem_limit: 192m
+    mem_reservation: 64m
+    cpus: 0.5
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      msg-rpc: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:11040/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  push:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: im-push
+    mem_limit: 192m
+    mem_reservation: 64m
+    cpus: 0.5
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      user-rpc: {condition: service_healthy}
+      group-rpc: {condition: service_healthy}
+      msggateway: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:11050/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  cron:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: im-cron
+    mem_limit: 128m
+    mem_reservation: 32m
+    cpus: 0.25
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+      conversation-rpc: {condition: service_healthy}
+      msg-rpc: {condition: service_healthy}
+      user-rpc: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:11020/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  im-api:
+    <<: *goim-service
+    # 12 个 goim 服务共用同一个镜像，只在这里声明构建，避免重复编译
+    build: *goim-build
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: im-api
+    mem_limit: 200m
+    mem_reservation: 64m
+    cpus: 0.5
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+      auth-rpc: {condition: service_healthy}
+      user-rpc: {condition: service_healthy}
+      conversation-rpc: {condition: service_healthy}
+      group-rpc: {condition: service_healthy}
+      msg-rpc: {condition: service_healthy}
+      relation-rpc: {condition: service_healthy}
+      third-rpc: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:11010/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  msggateway:
+    <<: *goim-service
+    environment:
+      <<: *goim-env
+      GOIM_SERVICE: im-msggateway
+    mem_limit: 512m
+    mem_reservation: 128m
+    cpus: 1.0
+    depends_on:
+      etcd: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mongo: {condition: service_healthy}
+      auth-rpc: {condition: service_healthy}
+      user-rpc: {condition: service_healthy}
+      msg-rpc: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:11030/metrics || exit 1"]
+      <<: *default-healthcheck
+
+  # ---------------------------------------------------------------------------
+  # goim-business
+  # ---------------------------------------------------------------------------
+  business-migrate:
+    image: goim-business:latest
+    logging: *default-logging
+    networks: [goim]
+    restart: "no"
+    command: ["/app/migrate", "-c", "/app/etc/prod.yaml", "up"]
+    environment: *biz-env
+    depends_on:
+      mysql: {condition: service_healthy}
+
+  business-api:
+    image: goim-business:latest
+    # 三个 business 进程共用镜像，只在这里声明构建
+    build: *biz-build
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 192m
+    mem_reservation: 64m
+    cpus: 0.5
+    command: ["/app/api", "-c", "/app/etc/prod.yaml"]
+    environment: *biz-env
+    extra_hosts:
+      - "${FILES_HOST}:host-gateway"
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      business-migrate: {condition: service_completed_successfully}
+      minio-init: {condition: service_completed_successfully}
+      minio-public-biz: {condition: service_completed_successfully}
+      im-api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:18181/readyz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  business-cron:
+    image: goim-business:latest
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 128m
+    mem_reservation: 32m
+    cpus: 0.25
+    command: ["/app/cron", "-c", "/app/etc/prod.yaml"]
+    environment: *biz-env
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      business-migrate: {condition: service_completed_successfully}
+
+  # ---------------------------------------------------------------------------
+  # 接入层：静态站点 + 反代 + TLS + WS
+  # ---------------------------------------------------------------------------
+  nginx:
+    image: goim-web:latest
+    build:
+      context: ..
+      dockerfile: goim-deploy/web/Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 96m
+    mem_reservation: 32m
+    cpus: 0.5
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      CHAT_DOMAIN: ${CHAT_DOMAIN}
+      FILES_HOST: ${FILES_HOST}
+      # 只替换这两个变量，避免 nginx 配置里的 $host / $http_upgrade 被 envsubst 清空
+      NGINX_ENVSUBST_FILTER: "^(CHAT_DOMAIN|FILES_HOST)$$"
+    volumes:
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      im-api: {condition: service_healthy}
+      msggateway: {condition: service_healthy}
+      business-api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/nginx-health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+networks:
+  goim:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
