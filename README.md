@@ -6,16 +6,16 @@
 
 | 层 | 容器 | 说明 |
 |---|---|---|
-| 接入 | `nginx` | 托管 `goim-web-chat` 构建产物，反代 `/api/v1`、`/biz-api`、`/ws`，独立 `files` 子域反代 MinIO |
+| 接入 | `nginx` | 托管 `goim-web-chat` 构建产物，反代 `/api/v1`、`/biz-api`、`/ws`，独立 `files` 子域反代 RustFS |
 | goim | `im-api`、`msggateway`、`msgtransfer`、`push`、`cron` | 5 个应用进程 |
 | goim RPC | `auth-rpc`、`conversation-rpc`、`group-rpc`、`msg-rpc`、`relation-rpc`、`user-rpc`、`third-rpc` | 7 个 zrpc 服务 |
 | business | `business-api`、`business-cron`、`business-migrate` | 同镜像三入口；`business-migrate` 为一次性迁移容器 |
-| 中间件 | `etcd`、`kafka`、`mongo`、`redis`、`mysql`、`minio` | 全部只在容器网络内，仅 Nginx 暴露 80/443 |
-| 初始化 | `kafka-init`、`minio-init`、`minio-public-im`、`minio-public-biz` | 一次性：预建 4 个 topic、2 个 bucket，并开放 `public/` 前缀匿名读 |
+| 中间件 | `etcd`、`kafka`、`mongo`、`redis`、`mysql`、`rustfs` | 全部只在容器网络内，仅 Nginx 暴露 80/443 |
+| 初始化 | `kafka-init`、`rustfs-init` | 一次性：预建 4 个 topic、2 个 bucket，并开放 `public/` 前缀匿名读 |
 
 ```
 goim-deploy/
-├── docker-compose.yml          # 全部 26 个服务（含 5 个一次性任务）
+├── docker-compose.yml          # 全部 24 个服务（含 3 个一次性任务）
 ├── .env.example                # 全部环境变量，复制为 .env
 ├── goim/
 │   ├── Dockerfile              # 一次编译 12 个二进制，共享一个镜像
@@ -29,7 +29,7 @@ goim-deploy/
 └── scripts/
     ├── init-env.sh             # 生成 .env 与随机密钥
     ├── deploy.sh               # 校验 -> 构建 -> 启动 -> 等待健康检查
-    ├── backup.sh               # MySQL/Mongo/Redis/MinIO/配置 备份 + 保留策略
+    ├── backup.sh               # MySQL/Mongo/Redis/RustFS/配置 备份 + 保留策略
     └── host-tuning.sh          # sysctl / ulimit / 可选 swap
 ```
 
@@ -41,6 +41,7 @@ goim-deploy/
   - `CHAT_DOMAIN`：聊天站点、API、WS
   - `FILES_HOST`：对象存储（预签名 URL 的 Host）
 - TLS 证书：`nginx/certs/fullchain.pem`、`nginx/certs/privkey.pem`（免费 DV 或 Let's Encrypt）。
+- CA 证书：`nginx/certs/ca.crt`，挂载给 `third-rpc` / `business-api` 用于校验 `FILES_ORIGIN`。自签场景放本地 CA；公有 CA 场景放对应根证书，或移除 compose 中的 `SSL_CERT_FILE` 挂载。
 - 安全组/防火墙：公网只开 **80、443**，SSH 22 限制为固定 IP；其余端口一律不开放。
 - 大陆服务器需先完成 ICP 备案。
 
@@ -56,9 +57,10 @@ sudo bash scripts/host-tuning.sh --swap
 bash scripts/init-env.sh
 vim .env    # 修改 CHAT_DOMAIN / FILES_HOST / CHAT_ORIGIN / FILES_ORIGIN
 
-# 3) 放置证书
+# 3) 放置证书（ca.crt 用于容器内校验 files 域名）
 cp /path/to/fullchain.pem nginx/certs/
 cp /path/to/privkey.pem   nginx/certs/
+cp /path/to/ca.crt        nginx/certs/
 
 # 4) 部署（构建 + 启动 + 等待健康检查）
 bash scripts/deploy.sh
@@ -70,12 +72,12 @@ bash scripts/deploy.sh
 
 ```bash
 curl -fsS https://chat.example.com/nginx-health          # ok
-curl -I https://files.example.com/                       # MinIO 返回 403/200 均说明反代通
+curl -I https://files.example.com/                       # RustFS 返回 403/200 均说明反代通
 docker compose ps
 docker compose logs -f im-api msggateway business-api nginx
 ```
 
-浏览器打开站点：注册 -> 登录 -> 建立 WS 长连接 -> 发消息 -> 上传头像/文件（直传 MinIO）。
+浏览器打开站点：注册 -> 登录 -> 建立 WS 长连接 -> 发消息 -> 上传头像/文件（直传 RustFS）。
 
 ## 4. 配置注入机制
 
@@ -99,7 +101,7 @@ docker compose logs -f im-api msggateway business-api nginx
 |---|---|---|
 | `JWT_ACCESS_SECRET` | `auth.rpc` 签发、`msggateway` 校验 | 同一个值（模板统一注入） |
 | `ADMIN_SECRET` | `auth.rpc` ↔ `business` | 必须一致，否则 business 换不到 IM admin token |
-| `MINIO_ROOT_USER/PASSWORD` | MinIO ↔ goim third.rpc ↔ business | 同一个 AccessKey/SecretKey |
+| `RUSTFS_ACCESS_KEY/SECRET_KEY` | RustFS ↔ goim third.rpc ↔ business | 同一个 AccessKey/SecretKey |
 | `BIZ_JWT_SECRET` | business 登录态 | ≥16 字符 |
 
 > 密码请使用纯字母数字：Mongo URI 与 MySQL DSN 是直接字符串拼接，特殊字符需要自行 URL 编码。
@@ -111,23 +113,22 @@ docker compose logs -f im-api msggateway business-api nginx
 | `/` | 静态文件 | Vue history 模式回退 `index.html`；`*.wasm` 指定 `application/wasm` |
 | `/api/v1/` | `im-api:18880` | 保留原路径 |
 | `/biz-api/` | `business-api:18180` | 保留原路径 |
-| `/ws` | `im-msggateway:50001` | Upgrade/Connection 头 + 3600s 读超时 |
-| `files` 子域 `/` | `minio:9000` | **保留 Host、不改写路径** |
+| `/ws` | `msggateway:50001` | Upgrade/Connection 头 + 3600s 读超时 |
+| `files` 子域 `/` | `rustfs:9000` | **保留 Host、不改写路径** |
 
 **预签名 URL 的坑（已按代码核对）**：`goim/pkg/storage/s3` 用 `Endpoint` 生成签名，所以：
 
 1. `S3_ENDPOINT` / `S3_PUBLIC_ENDPOINT` 都设为 `https://<FILES_HOST>`；
-2. `files` 子域的 Nginx 必须 `proxy_set_header Host $host;`，并显式透传原始 `$request_uri`（模板里用 `proxy_pass http://$minio$request_uri;`，不裁剪路径）；
-3. 容器内部若通过该域名访问 MinIO，compose 已为 `third-rpc`、`business-api` 加 `extra_hosts: <FILES_HOST>:host-gateway`，走宿主机 Nginx 回环；因此证书必须是容器信任的正式证书（自签证书会导致容器内 HTTPS 校验失败）；
-4. 浏览器直传的 CORS 由 Nginx 在 `files` 子域统一返回（预检 OPTIONS 直接 204，不再转发给 MinIO）；如需收紧来源，把 `Access-Control-Allow-Origin` 从 `*` 改为聊天域名。
+2. `files` 子域的 Nginx 必须 `proxy_set_header Host $host;`，并显式透传原始 `$request_uri`（模板里用 `proxy_pass http://$rustfs$request_uri;`，不裁剪路径）；
+3. 容器内部若通过该域名访问 RustFS，compose 已为 `third-rpc`、`business-api` 加 `extra_hosts: <FILES_HOST>:host-gateway`，走宿主机 Nginx 回环；两者通过 `SSL_CERT_FILE=/etc/ssl/certs/goim-local-ca.crt` 信任 `nginx/certs/ca.crt`；
+4. 浏览器直传的 CORS 由 Nginx 在 `files` 子域统一返回（预检 OPTIONS 直接 204，不再转发给 RustFS）；如需收紧来源，把 `Access-Control-Allow-Origin` 从 `*` 改为聊天域名。
 
 ## 6. 启动顺序（compose 自动处理）
 
 ```
-etcd / redis / mysql / mongo / kafka / minio  (healthcheck)
-  -> kafka-init / minio-init                   (completed)
-  -> minio-public-im / minio-public-biz        (completed)
-  -> business-migrate                          (completed)
+etcd / redis / mysql / mongo / kafka / rustfs  (healthcheck)
+  -> kafka-init / rustfs-init                   (completed)
+  -> business-migrate                           (completed)
   -> 7 个 RPC                                  (healthcheck = /metrics)
   -> msgtransfer / push / cron                 (healthcheck = /metrics)
   -> im-api / msggateway                       (healthcheck = /metrics)
@@ -145,7 +146,7 @@ etcd / redis / mysql / mongo / kafka / minio  (healthcheck)
 bash scripts/backup.sh
 ```
 
-输出到 `backups/<时间戳>/`：`mysql-*.sql.gz`、`mongo-goim.archive.gz`、`redis-dump.rdb`、`minio-data.tar.gz`、`deploy-config.tar.gz`；超过 `BACKUP_RETENTION_DAYS` 自动清理。配置 `BACKUP_RCLONE_REMOTE` 且安装 rclone 后会额外上传异地。
+输出到 `backups/<时间戳>/`：`mysql-*.sql.gz`、`mongo-goim.archive.gz`、`redis-dump.rdb`、`rustfs-data.tar.gz`、`deploy-config.tar.gz`；超过 `BACKUP_RETENTION_DAYS` 自动清理。配置 `BACKUP_RCLONE_REMOTE` 且安装 rclone 后会额外上传异地。
 
 建议加入 crontab：
 
@@ -153,7 +154,7 @@ bash scripts/backup.sh
 30 3 * * * cd /opt/goim-deploy && bash scripts/backup.sh >> backups/backup.log 2>&1
 ```
 
-> 单机部署必须做异地备份；MinIO 目录是热拷贝（崩溃一致），严格一致性可在低峰用 `mc mirror` 同步到外部存储。
+> 单机部署必须做异地备份；RustFS 目录是热拷贝（崩溃一致），严格一致性可在低峰用 `rc mirror` 同步到外部存储。
 
 ### 恢复（务必演练一次）
 
@@ -177,11 +178,11 @@ cat backups/<ts>/redis-dump.rdb | docker run --rm -i -v "$PWD/data/redis:/data" 
   sh -c 'cat > /data/dump.rdb && chown 999:999 /data/dump.rdb'
 docker compose start redis
 
-# MinIO：停容器 -> 清空数据目录 -> 解包 -> 启动
-docker compose stop minio
-rm -rf data/minio && mkdir -p data/minio
-tar -C data/minio -xzf backups/<ts>/minio-data.tar.gz
-docker compose start minio
+# RustFS：停容器 -> 清空数据目录 -> 解包 -> 启动
+docker compose stop rustfs
+rm -rf data/rustfs && mkdir -p data/rustfs
+tar -C data/rustfs -xzf backups/<ts>/rustfs-data.tar.gz
+docker compose start rustfs
 
 docker compose start im-api msggateway msgtransfer push cron business-api business-cron nginx
 ```
@@ -200,6 +201,17 @@ bash scripts/deploy.sh    # 重新构建并滚动重建（单机，短暂中断�
 - 只改 Nginx/TLS：`docker compose restart nginx`。
 - 迁移文件有新增：`business-migrate` 在每次 `up` 时都会执行 `up`，已执行的版本不会重复。
 
+从旧版 MinIO 编排升级时，需要同步改 `.env` 与数据目录：
+
+```bash
+# 1) 旧的 MINIO_* 变量改为 RUSTFS_*（见 .env.example）
+# 2) 停止旧栈并迁移数据目录
+docker compose down
+mv data/minio data/rustfs
+# 3) 重新启动，rustfs-init 会补建 bucket 与匿名读策略
+bash scripts/deploy.sh
+```
+
 ## 9. 资源与扩容
 
 compose 已按 4C8G 分配 `mem_limit` / `cpus`（合计约 7G 硬上限），并为每个容器配置 json-file 日志轮转（10m × 3）。达到以下任一阈值就应拆分或升配：
@@ -208,7 +220,7 @@ compose 已按 4C8G 分配 `mem_limit` / `cpus`（合计约 7G 硬上限），�
 |---|---|---|
 | 长连接 | 持续 > 5k | 拆 `msggateway` 到独立机器 |
 | CPU / 内存 | 持续 > 60% / 85% | 拆数据层（Kafka/Mongo/MySQL） |
-| 磁盘 | > 70% | 清理 Kafka/Mongo 留存、MinIO 扩容或迁对象存储 |
+| 磁盘 | > 70% | 清理 Kafka/Mongo 留存、RustFS 扩容或迁对象存储 |
 | Kafka lag | 持续 > 1000 | Kafka 独立、加分区 |
 
 ## 10. 常见问题
@@ -227,7 +239,7 @@ compose 已按 4C8G 分配 `mem_limit` / `cpus`（合计约 7G 硬上限），�
 ## 11. 安全清单
 
 - `nginx/certs`、`.env`、`data/`、`backups/` 均不入库（见 `.gitignore`）。
-- 中间件不映射公网端口；MinIO 控制台只绑 `127.0.0.1:9001`，用 SSH 隧道访问。
+- 中间件不映射公网端口；RustFS 控制台只绑 `127.0.0.1:9001`，用 SSH 隧道访问。
 - 首次上线后轮换 `.env` 中所有 `CHANGE_ME_*`（`init-env.sh` 已自动生成随机值）。
-- 对象存储 AccessKey 目前复用 MinIO root 账号，规模化后应为 goim/business 各建最小权限用户。
+- 对象存储 AccessKey 目前复用 RustFS 根账号，规模化后应为 goim/business 各建最小权限用户。
 - 定期执行 `docker compose pull` 更新中间件镜像，并做好备份后再升级。

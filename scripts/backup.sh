@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 单机备份：MySQL dump + MongoDB archive + Redis RDB + MinIO 数据目录 + 部署配置。
+# 单机备份：MySQL dump + MongoDB archive + Redis RDB + RustFS 数据目录 + 部署配置。
 # 建议由 cron 每日执行，并把备份目录同步到另一台机器/对象存储（异地备份）。
 set -euo pipefail
 
@@ -50,11 +50,11 @@ echo "  - Redis"
   'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" SAVE >/dev/null && cat /data/dump.rdb' \
   > "$DEST/redis-dump.rdb"
 
-echo "  - MinIO 数据目录"
-if [ -d "${DATA_DIR}/minio" ]; then
-  # 直接打包是崩溃一致快照；MinIO 运行中写入的极少量对象可能不在本次备份内。
-  # 需要严格一致性时请改用 mc mirror（见 README「备份与恢复」）。
-  tar -C "${DATA_DIR}/minio" -czf "$DEST/minio-data.tar.gz" .
+echo "  - RustFS 数据目录"
+if [ -d "${DATA_DIR}/rustfs" ]; then
+  # 直接打包是崩溃一致快照；RustFS 运行中写入的极少量对象可能不在本次备份内。
+  # 需要严格一致性时请改用 rc mirror（见 README「备份与恢复」）。
+  tar -C "${DATA_DIR}/rustfs" -czf "$DEST/rustfs-data.tar.gz" .
 fi
 
 echo "  - 部署配置"

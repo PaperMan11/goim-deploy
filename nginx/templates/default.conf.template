@@ -1,4 +1,4 @@
-# goim 单机 Nginx：静态站点 + 反代 im-api / business-api / msggateway(WS) + MinIO 子域
+# goim 单机 Nginx：静态站点 + 反代 im-api / business-api / msggateway(WS) + RustFS 子域
 # ${CHAT_DOMAIN} / ${FILES_HOST} 由官方 nginx 镜像的 envsubst 机制在启动时替换
 # （compose 中通过 NGINX_ENVSUBST_FILTER 限定，只替换这两个变量）。
 
@@ -35,7 +35,7 @@ server {
 
     root  /usr/share/nginx/html;
     index index.html;
-    # business 单请求上限 8MB；大文件走 MinIO 直传，不经过这里
+    # business 单请求上限 8MB；大文件走 RustFS 直传，不经过这里
     client_max_body_size 8m;
 
     # 用 Docker 内置 DNS 动态解析后端，容器重建换 IP 后无需重启 nginx
@@ -91,7 +91,7 @@ server {
 
     # goim msggateway WebSocket
     location /ws {
-        set $msggateway im-msggateway:50001;
+        set $msggateway msggateway:50001;
         proxy_pass http://$msggateway$request_uri;
         proxy_http_version 1.1;
         proxy_set_header Upgrade           $http_upgrade;
@@ -123,14 +123,14 @@ server {
     resolver 127.0.0.11 valid=10s ipv6=off;
 
     # 浏览器直传/下载所需的 CORS。预签名 URL 不带 Cookie，允许 * 即可；
-    # 预检请求直接在 Nginx 返回，不转发给 MinIO（MinIO 上没有签名会拒绝 OPTIONS）。
+    # 预检请求直接在 Nginx 返回，不转发给 RustFS（未签名的 OPTIONS 会被拒绝）。
     add_header Access-Control-Allow-Origin   "*" always;
     add_header Access-Control-Allow-Methods  "GET, PUT, POST, DELETE, HEAD" always;
     add_header Access-Control-Allow-Headers  "*" always;
     add_header Access-Control-Expose-Headers "ETag, x-amz-request-id" always;
 
     location / {
-        # 预检请求直接返回，不转发给 MinIO（MinIO 上没有签名会拒绝 OPTIONS）
+        # 预检请求直接返回，不转发给 RustFS（未签名的 OPTIONS 会被拒绝）
         if ($request_method = OPTIONS) {
             add_header Access-Control-Allow-Origin  "*";
             add_header Access-Control-Allow-Methods "GET, PUT, POST, DELETE, HEAD";
@@ -139,8 +139,8 @@ server {
             return 204;
         }
 
-        set $minio minio:9000;
-        proxy_pass http://$minio$request_uri;
+        set $rustfs rustfs:9000;
+        proxy_pass http://$rustfs$request_uri;
         proxy_http_version 1.1;
         proxy_set_header Host              $host;
         proxy_set_header X-Real-IP         $remote_addr;

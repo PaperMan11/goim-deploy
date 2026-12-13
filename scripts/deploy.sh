@@ -42,7 +42,17 @@ if [ ! -f nginx/certs/fullchain.pem ] || [ ! -f nginx/certs/privkey.pem ]; then
   exit 1
 fi
 
-mkdir -p data/mysql data/redis data/mongo data/etcd data/kafka data/minio backups nginx/certs
+if [ ! -f nginx/certs/ca.crt ]; then
+  echo "缺少 nginx/certs/ca.crt：third-rpc / business-api 需要它信任 files 域名。" >&2
+  echo "自签场景请放入本地 CA；公有 CA 场景请放入对应根证书，或移除 compose 中的 SSL_CERT_FILE 挂载。" >&2
+  exit 1
+fi
+
+mkdir -p data/mysql data/redis data/mongo data/etcd data/kafka data/rustfs backups nginx/certs
+
+# RustFS 镜像以 uid 10001 运行，绑定挂载目录必须对它可写。
+# root 执行时直接 chown；普通用户执行时退化为 0777（本地单机场景）。
+chown 10001:10001 data/rustfs 2>/dev/null || chmod 0777 data/rustfs
 
 NOFILE="$(ulimit -n)"
 if [ "$NOFILE" != "unlimited" ] && [ "$NOFILE" -lt 65535 ]; then
@@ -50,7 +60,7 @@ if [ "$NOFILE" != "unlimited" ] && [ "$NOFILE" -lt 65535 ]; then
 fi
 
 echo "==> 拉取中间件镜像"
-"${DC[@]}" pull etcd redis mongo mysql kafka minio 2>/dev/null || echo "部分镜像拉取失败，继续使用本地缓存" >&2
+"${DC[@]}" pull etcd redis mongo mysql kafka rustfs rustfs-init 2>/dev/null || echo "部分镜像拉取失败，继续使用本地缓存" >&2
 
 echo "==> 构建应用镜像（goim / business / web）"
 "${DC[@]}" build
@@ -77,7 +87,7 @@ wait_healthy() {
 }
 
 echo "==> 等待中间件就绪"
-for svc in etcd redis mysql mongo kafka minio; do
+for svc in etcd redis mysql mongo kafka rustfs; do
   wait_healthy "$svc" 360
 done
 

@@ -25,9 +25,9 @@ x-goim-env: &goim-env
   KAFKA_BROKERS: kafka:9092
   S3_ENDPOINT: ${FILES_ORIGIN}
   S3_PUBLIC_ENDPOINT: ${FILES_ORIGIN}
-  S3_ACCESS_KEY: ${MINIO_ROOT_USER}
-  S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
-  S3_BUCKET: ${MINIO_BUCKET_IM}
+  S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+  S3_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+  S3_BUCKET: ${RUSTFS_BUCKET_IM}
   ADMIN_SECRET: ${ADMIN_SECRET}
   JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
 
@@ -55,15 +55,18 @@ x-biz-env: &biz-env
   GOIM_BIZ_AUTH__JWT_SECRET: ${BIZ_JWT_SECRET}
   GOIM_BIZ_SERVER__TRUSTED_PROXIES: 172.28.0.0/16
   GOIM_BIZ_IM__BASE_URL: http://im-api:18880
-  GOIM_BIZ_IM__API_BASE_URL: ${CHAT_ORIGIN}/api/v1
-  GOIM_BIZ_IM__WS_URL: wss://${CHAT_DOMAIN}/ws
+  # 这两个值只用于返回给客户端（/im/token 与客户端配置），服务端调 goim 走上面的 base_url。
+  # 必须留相对路径：前端会按当前页面 origin 补全，否则用 IP/其它主机名打开页面时
+  # WS 与 IM API 会去连写死的域名，客户端解析不到就报 ERR_NAME_NOT_RESOLVED。
+  GOIM_BIZ_IM__API_BASE_URL: /api/v1
+  GOIM_BIZ_IM__WS_URL: /ws
   GOIM_BIZ_IM__ADMIN_USER_ID: ${IM_ADMIN_USER_ID}
   GOIM_BIZ_IM__ADMIN_SECRET: ${ADMIN_SECRET}
   GOIM_BIZ_STORAGE__ENDPOINT: ${FILES_ORIGIN}
   GOIM_BIZ_STORAGE__PUBLIC_ENDPOINT: ${FILES_ORIGIN}
-  GOIM_BIZ_STORAGE__ACCESS_KEY: ${MINIO_ROOT_USER}
-  GOIM_BIZ_STORAGE__SECRET_KEY: ${MINIO_ROOT_PASSWORD}
-  GOIM_BIZ_STORAGE__BUCKET: ${MINIO_BUCKET_BIZ}
+  GOIM_BIZ_STORAGE__ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+  GOIM_BIZ_STORAGE__SECRET_KEY: ${RUSTFS_SECRET_KEY}
+  GOIM_BIZ_STORAGE__BUCKET: ${RUSTFS_BUCKET_BIZ}
 
 services:
   # ---------------------------------------------------------------------------
@@ -210,8 +213,8 @@ services:
       retries: 10
       start_period: 30s
 
-  minio:
-    image: minio/minio:latest
+  rustfs:
+    image: rustfs/rustfs:latest
     restart: unless-stopped
     logging: *default-logging
     networks: [goim]
@@ -219,16 +222,18 @@ services:
     mem_reservation: 128m
     cpus: 0.5
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_VOLUMES: /data
     command: ["server", "/data", "--console-address", ":9001"]
     volumes:
-      - ${DATA_DIR:-./data}/minio:/data
+      - ${DATA_DIR:-./data}/rustfs:/data
     ports:
       # 控制台只绑本机回环，公网不可达；需要时用 SSH 隧道访问
       - "127.0.0.1:9001:9001"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/health/ready"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -253,44 +258,29 @@ services:
         done
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
 
-  # MinIO 初始化：minio/mc 镜像没有 shell，所以每条命令单独一个一次性服务，
-  # 通过 MC_HOST_local 注入访问凭证。
-  minio-init:
-    image: minio/mc:latest
+  # RustFS 初始化：rc 是 RustFS 官方 CLI，一次完成 bucket 创建与 public/ 匿名只读。
+  rustfs-init:
+    image: rustfs/rc:latest
     logging: *default-logging
     networks: [goim]
     depends_on:
-      minio:
+      rustfs:
         condition: service_healthy
     restart: "no"
     environment:
-      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
-    command: ["mb", "--ignore-existing", "local/${MINIO_BUCKET_IM}", "local/${MINIO_BUCKET_BIZ}"]
-
-  # public/ 前缀匿名可读：头像等稳定地址直接走 PublicEndpoint
-  minio-public-im:
-    image: minio/mc:latest
-    logging: *default-logging
-    networks: [goim]
-    depends_on:
-      minio-init:
-        condition: service_completed_successfully
-    restart: "no"
-    environment:
-      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
-    command: ["anonymous", "set", "download", "local/${MINIO_BUCKET_IM}/public"]
-
-  minio-public-biz:
-    image: minio/mc:latest
-    logging: *default-logging
-    networks: [goim]
-    depends_on:
-      minio-init:
-        condition: service_completed_successfully
-    restart: "no"
-    environment:
-      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
-    command: ["anonymous", "set", "download", "local/${MINIO_BUCKET_BIZ}/public"]
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      RUSTFS_BUCKET_IM: ${RUSTFS_BUCKET_IM}
+      RUSTFS_BUCKET_BIZ: ${RUSTFS_BUCKET_BIZ}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY"
+        rc bucket create -p "local/$$RUSTFS_BUCKET_IM"
+        rc bucket create -p "local/$$RUSTFS_BUCKET_BIZ"
+        rc bucket anonymous set download "local/$$RUSTFS_BUCKET_IM/public"
+        rc bucket anonymous set download "local/$$RUSTFS_BUCKET_BIZ/public"
 
   # ---------------------------------------------------------------------------
   # goim RPC（7 个）
@@ -396,15 +386,18 @@ services:
     environment:
       <<: *goim-env
       GOIM_SERVICE: third-rpc
+      # 信任 nginx/certs/ca.crt（本地自签 CA）；使用公有 CA 时改为对应根证书
+      SSL_CERT_FILE: /etc/ssl/certs/goim-local-ca.crt
     mem_limit: 160m
     mem_reservation: 48m
     cpus: 0.25
     depends_on:
       etcd: {condition: service_healthy}
-      minio-init: {condition: service_completed_successfully}
-      minio-public-im: {condition: service_completed_successfully}
+      rustfs-init: {condition: service_completed_successfully}
     extra_hosts:
       - "${FILES_HOST}:host-gateway"
+    volumes:
+      - ./nginx/certs/ca.crt:/etc/ssl/certs/goim-local-ca.crt:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:28070/metrics || exit 1"]
       <<: *default-healthcheck
@@ -537,15 +530,19 @@ services:
     mem_reservation: 64m
     cpus: 0.5
     command: ["/app/api", "-c", "/app/etc/prod.yaml"]
-    environment: *biz-env
+    environment:
+      <<: *biz-env
+      # 信任 nginx/certs/ca.crt（本地自签 CA）；使用公有 CA 时改为对应根证书
+      SSL_CERT_FILE: /etc/ssl/certs/goim-local-ca.crt
     extra_hosts:
       - "${FILES_HOST}:host-gateway"
+    volumes:
+      - ./nginx/certs/ca.crt:/etc/ssl/certs/goim-local-ca.crt:ro
     depends_on:
       mysql: {condition: service_healthy}
       redis: {condition: service_healthy}
       business-migrate: {condition: service_completed_successfully}
-      minio-init: {condition: service_completed_successfully}
-      minio-public-biz: {condition: service_completed_successfully}
+      rustfs-init: {condition: service_completed_successfully}
       im-api: {condition: service_healthy}
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:18181/readyz || exit 1"]

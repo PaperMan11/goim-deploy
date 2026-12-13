@@ -18,7 +18,7 @@ Prometheus:
   Port: 28070
   Path: /metrics
 
-# MinIO / S3 兼容对象存储。
+# RustFS / S3 兼容对象存储。
 # 预签名 URL 由 Endpoint 参与签名，因此 Endpoint 必须是浏览器可达的 https 域名，
 # 且 Nginx 的 files 子域必须保留 Host、不能改写路径。PublicEndpoint 用于 public/ 稳定地址。
 RustFS:
