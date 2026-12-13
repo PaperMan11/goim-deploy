@@ -3,6 +3,7 @@
 > 适用系统：Ubuntu Server 24.04.x LTS（noble），单机 Docker Compose 部署。
 > 目标：照着本文从上到下执行，第一次就能把 goim-all 全栈跑起来。
 > 部署工程位于 `goim-deploy/`，其余子项目（`goim`、`goim-business`、`goim-web-chat`、`goim-sdk-js`、`goim-sdk-core`）必须与它保持**同级目录**。
+> 本文是唯一的操作正文（通用步骤 + 占位符）；某次实机的实测数据、已知缺陷与环境差异见 `OPERATIONS-192.168.241.132.md`，两份文档不重复描述同一步骤。
 
 ---
 
@@ -61,7 +62,7 @@ echo "=== 80/443 占用 ==="; sudo ss -lntp | grep -E ':(80|443)\s' || echo "80/
 |---|---|---|---|
 | CPU | 4 vCPU | 6 vCPU | 12 个 goim 进程 + 6 个中间件抢核，`im-api` 延迟升高、WS 建连慢；构建镜像时更明显 |
 | 内存 | **8 GB** | 12 GB | compose 的 `mem_limit` 合计约 7 GB，4 GB 必 OOM Kill；Go 编译单个包峰值可达 1–2 GB |
-| 磁盘 | 70 GB SSD | 120 GB | 基础镜像（3 个 golang 镜像各约 700 MB）+ 构建缓存 + Kafka 72h 日志 + Mongo + MinIO + 备份，50 GB 很快满；磁盘满会导致 MySQL/Mongo 崩溃、构建失败 |
+| 磁盘 | 70 GB SSD | 120 GB | 基础镜像（3 个 golang 镜像各约 700 MB）+ 构建缓存 + Kafka 72h 日志 + Mongo + RustFS + 备份，50 GB 很快满；磁盘满会导致 MySQL/Mongo 崩溃、构建失败 |
 | Swap | 2 GB | 4–8 GB | 没有 swap，内存峰值时内核直接杀进程（通常先杀 Kafka/Mongo），表现为容器反复重启 |
 | 内核 | ≥ 5.15 | 24.04 自带 6.8 | 过老内核 cgroup v2、`vm.max_map_count` 行为不一致，Kafka/Mongo 可能起不来 |
 
@@ -110,7 +111,7 @@ sudo apt-get install -y \
 
 ### 2.3 时区与时间同步
 
-时间不准会直接导致 MinIO 预签名 URL 报 `SignatureDoesNotMatch`（签名带时间戳）。
+时间不准会直接导致 RustFS 预签名 URL 报 `SignatureDoesNotMatch`（签名带时间戳）。
 
 ```bash
 sudo timedatectl set-timezone Asia/Shanghai
@@ -139,7 +140,7 @@ timedatectl status
 | 27017 | MongoDB |
 | 3306 | MySQL |
 | 6379 | Redis |
-| 9000/9001 | MinIO API / 控制台（控制台只绑 `127.0.0.1:9001`） |
+| 9000/9001 | RustFS API / 控制台（控制台只绑 `127.0.0.1:9001`） |
 | 18010–18070 | 7 个 goim RPC |
 | 11010–11050 / 28010–28070 | Prometheus 指标 |
 | 18880 / 50001 / 18180 / 18181 | im-api / WS 网关 / business-api / business 探针 |
@@ -156,13 +157,24 @@ sudo ufw --force enable
 sudo ufw status verbose
 ```
 
+**容器回访宿主 80/443 必须额外放行**：`third-rpc`、`business-api` 通过
+`extra_hosts: <文件域名>:host-gateway` 反查 `https://<文件域名>`（走宿主机 Nginx）。
+默认 `deny incoming` 会把这些来自 `172.28.0.0/16` 的包静默丢弃，表现为上传 `complete` 接口 60 s 后 504、日志报 `s3: HeadObject ... context canceled`（见 10.3）：
+
+```bash
+sudo ufw allow from 172.28.0.0/16 to any port 80  proto tcp comment 'goim containers -> nginx 80'
+sudo ufw allow from 172.28.0.0/16 to any port 443 proto tcp comment 'goim containers -> nginx 443'
+```
+
+> 若改过 compose 的网络子网，这里的网段要同步修改。重装系统后这两条规则需要重新添加。
+
 > **重要**：Docker 发布端口时会直接写 iptables，**绕过 ufw**。所以不要指望 ufw 保护中间件——
 > 真正的保护是 compose 里只映射了 `80/443`（以及只绑回环的 `9001`）。
 > 如果这台 VM 没有公网 IP、只在局域网测试，ufw 可以不开。
 
-### 2.5 SSH 隧道看 MinIO 控制台（可选）
+### 2.5 SSH 隧道看 RustFS 控制台（可选）
 
-MinIO 控制台只监听 `127.0.0.1:9001`，需要时从你的电脑建立隧道：
+RustFS 控制台只监听 `127.0.0.1:9001`，需要时从你的电脑建立隧道：
 
 ```bash
 ssh -L 9001:127.0.0.1:9001 ubuntu@<VM_IP>
@@ -483,9 +495,9 @@ FILES_ORIGIN=https://<文件域名>
 | `MYSQL_USER` / `MYSQL_PASSWORD` | business 连接 MySQL 的账号 | 自动生成 |
 | `REDIS_PASSWORD` | Redis 密码，goim 与 business 共用 | 自动生成 |
 | `MONGO_USER` / `MONGO_PASSWORD` | Mongo 账号（同时是 root） | 自动生成 |
-| `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` | MinIO 账号，同时作为 S3 AccessKey/SecretKey 给 goim 与 business | 自动生成 |
-| `MINIO_BUCKET_IM` | goim third.rpc 的 bucket（默认 `goim-files`） | 一般不改 |
-| `MINIO_BUCKET_BIZ` | business 文件能力的 bucket（默认 `goim-business`） | 一般不改 |
+| `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | RustFS 账号，同时作为 S3 AccessKey/SecretKey 给 goim 与 business | 自动生成 |
+| `RUSTFS_BUCKET_IM` | goim third.rpc 的 bucket（默认 `goim-files`） | 一般不改 |
+| `RUSTFS_BUCKET_BIZ` | business 文件能力的 bucket（默认 `goim-business`） | 一般不改 |
 | `JWT_ACCESS_SECRET` | goim auth.rpc 签发、msggateway 校验的 JWT 密钥 | 自动生成 |
 | `ADMIN_SECRET` | auth.rpc 与 business 之间的管理员共享密钥，**两边必须一致** | 自动生成 |
 | `BIZ_JWT_SECRET` | business 自己签发的登录 JWT（≥16 字符） | 自动生成 |
@@ -549,6 +561,7 @@ mkdir -p /opt/goim-all/goim-deploy/nginx/certs
 ~/.acme.sh/acme.sh --install-cert -d <你的域名> -d <文件域名> \
   --key-file       /opt/goim-all/goim-deploy/nginx/certs/privkey.pem \
   --fullchain-file /opt/goim-all/goim-deploy/nginx/certs/fullchain.pem \
+  --ca-file        /opt/goim-all/goim-deploy/nginx/certs/ca.crt \
   --reloadcmd      "cd /opt/goim-all/goim-deploy && docker compose exec nginx nginx -s reload 2>/dev/null || true"
 ```
 
@@ -567,7 +580,8 @@ sudo certbot certonly --standalone \
 
 sudo cp /etc/letsencrypt/live/<你的域名>/fullchain.pem /opt/goim-all/goim-deploy/nginx/certs/
 sudo cp /etc/letsencrypt/live/<你的域名>/privkey.pem   /opt/goim-all/goim-deploy/nginx/certs/
-sudo chown $USER:$USER /opt/goim-all/goim-deploy/nginx/certs/*.pem
+sudo cp /etc/letsencrypt/live/<你的域名>/chain.pem     /opt/goim-all/goim-deploy/nginx/certs/ca.crt
+sudo chown $USER:$USER /opt/goim-all/goim-deploy/nginx/certs/*.pem /opt/goim-all/goim-deploy/nginx/certs/ca.crt
 ```
 
 续期时 Nginx 占着 80 端口，需要短暂停启：
@@ -579,14 +593,59 @@ sudo certbot renew --pre-hook "cd /opt/goim-all/goim-deploy && docker compose st
 
 写入 root 的 crontab 即可自动续期。
 
-### 7.4 自签证书只适合纯浏览器验证
+### 7.4 自签证书（仅内网验证）
 
-如果暂时没有域名，只能用自签证书跑通页面，但要注意：
+没有域名时可以自签，但浏览器和容器必须信任同一张 CA。在 `nginx/certs/` 下执行：
 
-- `third-rpc` 和 `business-api` 在容器内会通过 `https://<FILES_HOST>` 访问 MinIO 上传对象，Go 默认校验证书，**自签会导致上传失败**；
-- 浏览器也会报警告。
+```bash
+cd /opt/goim-all/goim-deploy/nginx/certs
 
-因此正式验证文件上传/头像功能，请使用 7.2 或 7.3 的真实证书。
+# 1) 自建 CA（ca.key 是私钥，勿外传、勿入库）
+openssl genrsa -out ca.key 4096
+openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+  -subj "/C=CN/O=Goim Local/CN=goim-local-ca" -out ca.crt
+
+# 2) 服务器证书：SAN 必须覆盖两个域名和常用 IP，否则 WSS/预签名会因主机名不匹配被拒
+cat > san.cnf <<'CNF'
+[req]
+distinguished_name=dn
+req_extensions=v3_req
+prompt=no
+[dn]
+CN=<你的域名>
+[v3_req]
+subjectAltName=@alt
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+basicConstraints=CA:FALSE
+[alt]
+DNS.1=<你的域名>
+DNS.2=<文件域名>
+DNS.3=localhost
+IP.1=<VM_IP>
+IP.2=127.0.0.1
+CNF
+
+openssl genrsa -out privkey.pem 2048
+openssl req -new -key privkey.pem -out server.csr -config san.cnf
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out server.crt -days 825 -sha256 -extfile san.cnf -extensions v3_req
+cat server.crt ca.crt > fullchain.pem
+
+chmod 644 ca.crt fullchain.pem server.crt
+chmod 600 privkey.pem ca.key
+rm -f server.csr san.cnf ca.srl
+```
+
+- `third-rpc` / `business-api` 通过 `SSL_CERT_FILE=/etc/ssl/certs/goim-local-ca.crt` 信任 `ca.crt`，容器内访问 `https://<文件域名>` 才不会报 `x509`；
+- 客户端必须导入同一张 `ca.crt`，否则浏览器报警告、`wss://` 可能被直接拒绝：
+  - Windows：`certutil -addstore -f Root ca.crt`（管理员）
+  - Linux：`sudo cp ca.crt /usr/local/share/ca-certificates/goim-local-ca.crt && sudo update-ca-certificates`
+- 命令行自测可用 `--cacert nginx/certs/ca.crt` 或 `-k`（仅测试）。
+
+正式环境请使用 7.2 或 7.3 的真实证书，并把对应根证书放入 `ca.crt`（或移除 compose 中的 `SSL_CERT_FILE` 挂载）。
+
+> Windows 的 `curl.exe` 对自签 CA 会因缺少 CRL 报 `CRYPT_E_NO_REVOCATION_CHECK`，加 `--ssl-no-revoke` 即可，不代表证书装错。
 
 ### 7.5 证书文件要求
 
@@ -597,7 +656,7 @@ goim-deploy/nginx/certs/fullchain.pem
 goim-deploy/nginx/certs/privkey.pem
 ```
 
-文件名不能变。权限建议 `644`（容器内以非 root 读取）：
+`third-rpc` / `business-api` 还固定读取 `nginx/certs/ca.crt`。文件名不能变，权限建议 `644`（容器内以非 root 读取）：
 
 ```bash
 ls -l nginx/certs/
@@ -632,8 +691,8 @@ bash scripts/deploy.sh
 1. 检查 `.env`、`CHANGE_ME_`、证书、`ulimit`；
 2. `docker compose pull` 拉 6 个中间件；
 3. `docker compose build` 构建 3 个镜像（goim / business / web）；
-4. `docker compose up -d` 启动全部 26 个服务；
-5. 依次等待 `etcd redis mysql mongo kafka minio` 和 `im-api msggateway business-api nginx` 健康。
+4. `docker compose up -d` 启动全部 24 个服务；
+5. 依次等待 `etcd redis mysql mongo kafka rustfs` 和 `im-api msggateway business-api nginx` 健康。
 
 首次构建大约需要 10–30 分钟（取决于网络与 CPU），其中：
 
@@ -644,12 +703,12 @@ bash scripts/deploy.sh
 
 | 报错关键词 | 原因 | 处理 |
 |---|---|---|
-| `go mod download` 超时 / `dial tcp ... proxy.golang.org` | 容器内拉不到 Go 模块 | 在 `goim/Dockerfile`、`business/Dockerfile`、`web/Dockerfile` 的 `WORKDIR` 后各加一行 `ENV GOPROXY=https://goproxy.cn,direct`，然后重新 `docker compose build` |
-| `npm ci` 卡住 / `ETIMEDOUT registry.npmjs.org` | npm 源慢 | 在 `web/Dockerfile` 的 `RUN npm ci` 前加 `RUN npm config set registry https://registry.npmmirror.com` |
+| `go mod download` 超时 / `dial tcp ... proxy.golang.org` | 容器内拉不到 Go 模块 | 三个 Dockerfile 已内置 `ENV GOPROXY=https://goproxy.cn,direct` 与 `GOSUMDB=off`；仍失败时检查宿主机到 goproxy.cn 的网络 |
+| `npm ci` 卡住 / `ETIMEDOUT registry.npmjs.org` | npm 源慢 | `web/Dockerfile` 已内置 `npm config set registry https://registry.npmmirror.com`；仍失败时检查镜像加速 |
 | `failed to solve: golang:1.26-alpine: not found` | 镜像没拉到 | 先 `docker pull golang:1.26-alpine`；仍失败就检查 3.5 的镜像加速 |
 | `no space left on device` | 磁盘不足 | `docker system df` 查看占用，清理后重试；确保磁盘 ≥ 70G |
 
-> 上面三行 `ENV` / `npm config` 是本地一次性改动，只影响构建，不改变运行逻辑。
+> `GOPROXY` / `GOSUMDB` / npm registry 只影响构建阶段，不改变运行逻辑。
 
 ### 8.4 看健康状态
 
@@ -661,8 +720,8 @@ docker compose ps
 
 | 类型 | 服务 | 状态 |
 |---|---|---|
-| 中间件 | etcd / redis / mysql / mongo / kafka / minio | `Up (healthy)` |
-| 一次性任务 | kafka-init、minio-init、minio-public-im、minio-public-biz、business-migrate | `Exited (0)` —— **正常**，不要当成故障 |
+| 中间件 | etcd / redis / mysql / mongo / kafka / rustfs | `Up (healthy)` |
+| 一次性任务 | kafka-init、rustfs-init、business-migrate | `Exited (0)` —— **正常**，不要当成故障 |
 | 应用 | 12 个 goim 进程、business-api、business-cron | `Up (healthy)`（business-cron 无探针，`Up` 即可） |
 | 接入 | nginx | `Up (healthy)` |
 
@@ -792,7 +851,7 @@ wss://<你的域名>/ws?...   101 Switching Protocols
 1. 用正常窗口注册/登录 `alice`，用无痕窗口注册/登录 `bob`；
 2. 搜索用户、加好友、互相发消息（文字）；
 3. 建群、拉人、群发消息；
-4. 修改头像（走 MinIO 直传）；
+4. 修改头像（走 RustFS 直传）；
 5. 在聊天里发送图片/文件。
 
 每一项都能看到实时到达，说明 `im-api → msg-rpc → Kafka → msgtransfer/push → msggateway` 整条链路通了。
@@ -800,7 +859,7 @@ wss://<你的域名>/ws?...   101 Switching Protocols
 ### 9.5 对象存储与预签名直传
 
 ```bash
-# MinIO 反代是否通：返回 403 AccessDenied 就是通的（根路径不允许列目录）
+# RustFS 反代是否通：返回 403 AccessDenied 就是通的（根路径不允许列目录）
 curl -sS -o /dev/null -w '%{http_code}\n' https://<文件域名>/
 
 # 预检请求：期望 204
@@ -846,12 +905,28 @@ crontab -e
 30 3 * * * cd /opt/goim-all/goim-deploy && bash scripts/backup.sh >> backups/backup.log 2>&1
 ```
 
-备份内容：MySQL dump、Mongo archive、Redis RDB、MinIO 数据目录、部署配置；超过 `BACKUP_RETENTION_DAYS` 自动清理。配置 `BACKUP_RCLONE_REMOTE` 且安装 rclone 后会额外上传异地。
+备份内容：MySQL dump、Mongo archive、Redis RDB、RustFS 数据目录、部署配置；超过 `BACKUP_RETENTION_DAYS` 自动清理。配置 `BACKUP_RCLONE_REMOTE` 且安装 rclone 后会额外上传异地。
 
 > 单机部署**必须**做异地备份。`.env`、证书、`data/`、`backups/` 都已在 `.gitignore` 中，不要提交仓库。
-> 恢复流程见 `README.md` 第 7 节，上线前务必演练一次。
+> 恢复流程见项目根目录的 [`README.md`](../README.md) 第 7 节，上线前务必演练一次。
 
-### 10.2 升级 / 重新部署
+### 10.2 启停、升级与重装
+
+```bash
+cd /opt/goim-all/goim-deploy
+
+docker compose ps                                             # 状态
+docker stats --no-stream                                      # 资源占用
+docker compose stop                                           # 停止全部（保留容器）
+docker compose start                                          # 启动全部
+docker compose restart im-api msggateway business-api nginx    # 只重启应用层
+docker compose logs -f --tail=200 business-api                 # 单服务排障
+
+docker compose down                                           # 删容器与网络，保留 data/
+docker compose down -v                                        # 额外删卷，data/ 仍需手工删除
+```
+
+升级（代码变更）：
 
 ```bash
 # 1) 更新代码（各子项目独立仓库；或重新打包 scp 覆盖 /opt/goim-all）
@@ -859,24 +934,26 @@ for d in goim goim-business goim-web-chat goim-sdk-js goim-sdk-core; do
   git -C /opt/goim-all/$d pull
 done
 
-# 2) 重新构建并启动（单机，会短暂中断）
+# 2) 升级前必须先备份（见 10.1）
+bash scripts/backup.sh
+
+# 3) 重新构建并启动（单机，会短暂中断；2 vCPU 用串行构建避免 OOM）
 cd /opt/goim-all/goim-deploy
-bash scripts/deploy.sh
+sudo env COMPOSE_PARALLEL_LIMIT=1 bash scripts/deploy.sh
 ```
 
-只改配置模板（`goim/config/*.yaml.tpl`）时：
+不同改动对应的操作：
 
-```bash
-docker compose up -d --force-recreate im-api     # entrypoint 会重新渲染模板
-```
-
-只改 Nginx 配置或换证书时：
-
-```bash
-docker compose restart nginx
-```
+| 改动内容 | 需要的操作 | 原因 |
+|---|---|---|
+| `.env` 里的值 | `docker compose up -d --force-recreate <服务名>` | 变量在容器启动时由 entrypoint 渲染 |
+| `goim/config/*.yaml.tpl`、`nginx/templates/*`、前端代码 | `docker compose build <服务>` 再 `up -d` | 模板与静态产物打进镜像，不是挂载 |
+| 仅换证书（文件名不变） | `docker compose restart nginx` | 证书是挂载进容器的 |
+| `docker-compose.yml` | `docker compose up -d` | 受影响容器需要重建 |
 
 数据库迁移：`business-migrate` 每次 `up` 都会执行 `up`，已执行过的版本不会重复执行。
+
+销毁式重装前至少确认两件事：`bash scripts/backup.sh` 已成功、`.env` 与 `nginx/certs/` 已另存。
 
 ### 10.3 常见故障排查
 
@@ -918,7 +995,7 @@ curl -sS http://127.0.0.1/nginx-health
 
 1. `grep FILES_ORIGIN .env` 是否与浏览器地址栏域名完全一致（协议、端口、无尾斜杠）；
 2. `timedatectl status` 时间是否同步；
-3. Nginx `files` 子域是否 `proxy_set_header Host $host;` 且 `proxy_pass http://$minio$request_uri;`（不要改写路径）；
+3. Nginx `files` 子域是否 `proxy_set_header Host $host;` 且 `proxy_pass http://$rustfs$request_uri;`（不要改写路径）；
 4. `docker compose logs third-rpc business-api | grep -i -E 's3|signature|403'`。
 
 #### 浏览器上传被 CORS 拦截
@@ -977,15 +1054,82 @@ docker image prune -f
 docker builder prune -f
 ```
 
-Kafka 日志保留 72h，Mongo/MinIO 持续增长，长期运行请监控磁盘 > 70% 告警。
+Kafka 日志保留 72h，Mongo/RustFS 持续增长，长期运行请监控磁盘 > 70% 告警。
+
+#### `deploy.sh` 卡在 `chmod: changing permissions of 'data/rustfs': Operation not permitted`
+
+`deploy.sh` 里有 `chown 10001:10001 data/rustfs 2>/dev/null || chmod 0777 data/rustfs`——RustFS 镜像以 uid 10001 运行，绑定挂载目录必须对它可写。
+普通用户执行时 `chown` 和 `chmod` 双双失败，`set -e` 直接中断，日志只有这一行，看起来像"没反应"。用 root 执行即可：
+
+```bash
+sudo env COMPOSE_PARALLEL_LIMIT=1 bash scripts/deploy.sh
+```
+
+#### 上传成功但 `complete` 接口 504 / `s3: HeadObject ... context canceled`
+
+`business-api` 日志出现 `context canceled`、`latency_ms=60087`、`error_code=9002`，根因基本都是容器内访问不到 `https://<文件域名>`。按顺序查：
+
+```bash
+docker compose exec business-api sh -c 'wget -q -O- --no-check-certificate --timeout=5 https://<文件域名>/ ; echo code=$?'
+sudo ufw status | grep 172.28
+```
+
+- 超时且 ufw 没有 `172.28.0.0/16` 的 80/443 放行 → 见 2.4，补规则即可生效，无需重启容器；
+- 报 `x509` → 见下一条；
+- `--resolve` 正常、容器内不正常 → 检查 `extra_hosts` 是否仍指向 `host-gateway`。
+
+#### 容器内报 `x509: certificate signed by unknown authority`
+
+```bash
+docker compose exec business-api ls -l /etc/ssl/certs/goim-local-ca.crt
+docker compose exec business-api env | grep SSL_CERT_FILE
+```
+
+- `ca.crt` 必须存在于 `nginx/certs/` 并挂载进去（`deploy.sh` 会硬校验）；
+- 公有 CA 场景换成对应根证书，或移除 compose 中的 `SSL_CERT_FILE` 与挂载；
+- **CA 无法 COPY 进镜像**：`goim/Dockerfile.dockerignore` 排除了 `nginx/certs`，只能挂载，改 Dockerfile 无效。
+
+#### 浏览器 WebSocket 报 `ERR_NAME_NOT_RESOLVED`
+
+页面能打开但一直"未连接"，说明前端去连了一个解析不到的主机名。先看 `/biz-api/v1/im/token` 返回的 `wsUrl` / `apiBaseUrl`：
+
+- 必须是相对路径 `/ws`、`/api/v1`（前端按 `location.origin` 补全），不能是写死的 `wss://<你的域名>/ws`，否则用 IP 打开页面时必然解析失败；
+- 若配置成了绝对域名，改 `.env`/compose 后 `docker compose up -d business-api` 重建容器即可，不需要重新构建镜像；
+- 用自签证书时，客户端还需导入 `ca.crt`，否则握手会被拒绝（见 7.4）。
+
+#### 中间件镜像拉不下来
+
+- `docker.io` 超时：确认 3.5 的镜像加速仍生效，`sudo systemctl restart docker` 后重试；
+- `quay.io/coreos/etcd` 偶发 401/超时：重试，或用 `docker images` 确认已有本地缓存；
+- **不要回退 MinIO 镜像**：`minio/minio` 已不可用，本栈固定使用 `rustfs/rustfs` + `rustfs/rc`；
+- `docker compose pull` 失败不会阻断 `deploy.sh`，首次部署建议单独确认：
+
+```bash
+docker compose pull etcd redis mongo mysql kafka rustfs rustfs-init
+```
+
+#### WebSocket 手工自测注意
+
+```bash
+curl -i -N --http1.1 --max-time 6 \
+  --cacert nginx/certs/ca.crt --resolve <你的域名>:443:127.0.0.1 \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+  'https://<你的域名>/ws?userID=<userId>&token=<imToken>&platformID=5&deviceID=dev-1&operationID=1&sendResponse=true&isBackground=false&compression=false&sdkType=web&sdkVersion=1.0.0'
+```
+
+- 必须 `--http1.1`（HTTP/2 不支持该 Upgrade 语义）；
+- 必须用 `/im/token` 返回的 **IM token**，不是业务 `accessToken`；`platformID` 要与 token 中一致（Web 约定 5）；
+- 返回 `101` 后连接保持，curl 会因 `--max-time` 超时退出并打印 `0 bytes received`，**这不是失败**；
+- `502` 时确认 `/ws` 上游是 `msggateway:50001`。
 
 ### 10.4 安全清单
 
-- 公网只开 22 / 80 / 443；MinIO 控制台只走 SSH 隧道；
+- 公网只开 22 / 80 / 443；RustFS 控制台只走 SSH 隧道；
 - `.env`、`nginx/certs`、`data/`、`backups/` 权限收紧（`.env` 已是 `600`）；
 - 首次上线后不要保留任何 `CHANGE_ME_*`；
 - SSH 建议禁用密码登录、改用密钥，并用 `ufw limit 22/tcp` 或安全组限制来源；
-- 对象存储目前复用 MinIO root 账号，规模化后应为 goim / business 各建最小权限用户；
+- 对象存储目前复用 RustFS 根账号，规模化后应为 goim / business 各建最小权限用户；
 - 升级中间件前先备份，再 `docker compose pull` + `bash scripts/deploy.sh`。
 
 ---
@@ -1012,7 +1156,7 @@ bash scripts/init-env.sh
 vim .env        # 改 CHAT_DOMAIN / FILES_HOST / CHAT_ORIGIN / FILES_ORIGIN
 
 # 6. 证书（acme.sh 或 certbot，见第 7 节）
-ls nginx/certs/fullchain.pem nginx/certs/privkey.pem
+ls nginx/certs/fullchain.pem nginx/certs/privkey.pem nginx/certs/ca.crt
 
 # 7. 部署
 bash scripts/deploy.sh
