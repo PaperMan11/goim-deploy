@@ -4,3 +4,5 @@ data/
 backups/
 nginx/certs/*
 !nginx/certs/.gitkeep
+.trae/
+.screenshots/

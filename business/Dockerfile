@@ -5,6 +5,9 @@
 
 FROM golang:1.24-alpine AS build
 WORKDIR /src/goim-business
+# 国内网络下直连 proxy.golang.org / sum.golang.org 会超时
+ENV GOPROXY=https://goproxy.cn,direct
+ENV GOSUMDB=off
 
 COPY goim-business/go.mod goim-business/go.sum ./
 RUN go mod download

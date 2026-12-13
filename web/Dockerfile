@@ -6,6 +6,9 @@
 # 1) 编译 goim-sdk-core 为 wasm（wasm 产物不入库，必须每次从源码构建）
 FROM golang:1.26-alpine AS wasm
 WORKDIR /src/goim-sdk-core
+# 国内网络下直连 proxy.golang.org / sum.golang.org 会超时
+ENV GOPROXY=https://goproxy.cn,direct
+ENV GOSUMDB=off
 COPY goim-sdk-core/go.mod goim-sdk-core/go.sum ./
 RUN go mod download
 COPY goim-sdk-core/ ./
@@ -19,7 +22,8 @@ FROM node:22-alpine AS build
 WORKDIR /src
 COPY goim-web-chat/package.json goim-web-chat/package-lock.json /src/goim-web-chat/
 WORKDIR /src/goim-web-chat
-RUN npm ci --no-audit --no-fund
+RUN npm config set registry https://registry.npmmirror.com \
+    && npm ci --no-audit --no-fund
 WORKDIR /src
 COPY goim-sdk-js/ /src/goim-sdk-js/
 COPY goim-web-chat/ /src/goim-web-chat/
