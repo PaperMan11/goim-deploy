@@ -912,6 +912,32 @@ crontab -e
 
 ### 10.2 启停、升级与重装
 
+日常操作统一走 `scripts/ops.sh`，只有脚本未覆盖的特殊场景才需要本节末尾的原生命令。
+
+| 命令 | 作用 |
+|---|---|
+| `bash scripts/ops.sh status` | 总览：容器状态、异常汇总、一次性任务退出码、资源占用 |
+| `bash scripts/ops.sh list` | 按分组列出全部服务名 |
+| `bash scripts/ops.sh start [服务...]` | 启动全部或指定服务 |
+| `bash scripts/ops.sh stop [服务...]` | 停止全部或指定服务（保留容器与数据） |
+| `bash scripts/ops.sh restart [服务...]` | 重启全部或指定服务 |
+| `bash scripts/ops.sh logs <服务> [-f]` | 查看日志，默认 `--tail=200`，附加参数透传 |
+| `bash scripts/ops.sh upgrade <服务...>` | 单服务升级：重建共享镜像后只替换目标容器（`--no-deps`） |
+| `bash scripts/ops.sh upgrade-all` | 全量升级：先备份，再执行 `deploy.sh` |
+| `bash scripts/ops.sh health` | 健康巡检，存在异常返回非 0，可直接接监控或定时任务 |
+| `bash scripts/ops.sh doctor` | 部署前置自检：Docker、`.env`、证书、ulimit、`vm.max_map_count`、磁盘 |
+| `bash scripts/ops.sh backup` | 执行一次备份（等同 10.1 的 `scripts/backup.sh`） |
+| `bash scripts/ops.sh exec <服务> <命令...>` | 在容器内执行命令 |
+| `bash scripts/ops.sh pull` | 拉取中间件镜像 |
+| `bash scripts/ops.sh down [--volumes]` | 删除容器与网络；`--volumes` 额外删卷，`data/` 仍需手工删除 |
+
+**单服务升级的镜像归属**：12 个 goim 进程共用 `goim-server` 镜像，但 compose 里只有 `im-api` 声明了 `build`。
+脚本按目标服务自动选择构建者（`im-api` / `business-api` / `nginx`），同类服务一次命令只构建一次镜像，
+再用 `up -d --no-deps --force-recreate` 只替换目标容器，不会连带重启 etcd/MySQL 等依赖。
+`kafka-init`、`rustfs-init`、`business-migrate` 属于一次性任务，`upgrade` 会跳过，需要时用 `docker compose run --rm <服务>`。
+
+排障或脚本不适用时，仍可直接使用原生命令：
+
 ```bash
 cd /opt/goim-all/goim-deploy
 
