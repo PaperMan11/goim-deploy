@@ -30,6 +30,7 @@ goim-deploy/
     ├── init-env.sh             # 生成 .env 与随机密钥
     ├── deploy.sh               # 校验 -> 构建 -> 启动 -> 等待健康检查
     ├── backup.sh               # MySQL/Mongo/Redis/RustFS/配置 备份 + 保留策略
+    ├── restore.sh              # 从备份恢复 MySQL/Mongo/Redis/RustFS（含原地快照 + dry-run）
     └── host-tuning.sh          # sysctl / ulimit / 可选 swap
 ```
 
@@ -156,36 +157,9 @@ bash scripts/backup.sh
 
 > 单机部署必须做异地备份；RustFS 目录是热拷贝（崩溃一致），严格一致性可在低峰用 `rc mirror` 同步到外部存储。
 
-### 恢复（务必演练一次）
+### 恢复
 
-```bash
-cd goim-deploy
-# 停应用，保留中间件
-docker compose stop nginx im-api msggateway msgtransfer push cron business-api business-cron
-
-# MySQL
-gunzip -c backups/<ts>/mysql-goim_business.sql.gz | docker compose exec -T mysql \
-  sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD"'
-
-# MongoDB
-docker compose exec -T mongo mongorestore --drop --gzip \
-  --uri "mongodb://$MONGO_USER:$MONGO_PASSWORD@127.0.0.1:27017/?authSource=admin" \
-  --archive < backups/<ts>/mongo-goim.archive.gz
-
-# Redis：停容器替换文件后启动
-docker compose stop redis
-cat backups/<ts>/redis-dump.rdb | docker run --rm -i -v "$PWD/data/redis:/data" alpine \
-  sh -c 'cat > /data/dump.rdb && chown 999:999 /data/dump.rdb'
-docker compose start redis
-
-# RustFS：停容器 -> 清空数据目录 -> 解包 -> 启动
-docker compose stop rustfs
-rm -rf data/rustfs && mkdir -p data/rustfs
-tar -C data/rustfs -xzf backups/<ts>/rustfs-data.tar.gz
-docker compose start rustfs
-
-docker compose start im-api msggateway msgtransfer push cron business-api business-cron nginx
-```
+恢复策略、`restore.sh` 用法、etcd/Kafka 的手动恢复、演练建议，详见 [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md)。**务必在上线前演练一次从备份恢复**。
 
 ## 8. 升级 / 重建
 

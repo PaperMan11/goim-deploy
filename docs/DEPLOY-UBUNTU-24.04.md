@@ -908,7 +908,7 @@ crontab -e
 备份内容：MySQL dump、Mongo archive、Redis RDB、RustFS 数据目录、部署配置；超过 `BACKUP_RETENTION_DAYS` 自动清理。配置 `BACKUP_RCLONE_REMOTE` 且安装 rclone 后会额外上传异地。
 
 > 单机部署**必须**做异地备份。`.env`、证书、`data/`、`backups/` 都已在 `.gitignore` 中，不要提交仓库。
-> 恢复流程见项目根目录的 [`README.md`](../README.md) 第 7 节，上线前务必演练一次。
+> 恢复流程详见同目录下的 [`BACKUP-RESTORE.md`](BACKUP-RESTORE.md)（含 `restore.sh` 用法、etcd/Kafka 手动恢复、演练建议），**上线前务必演练一次**。
 
 ### 10.2 启停、升级与重装
 
