@@ -1,0 +1,46 @@
+# ---------------------------------------------------------------------------
+# 运维端口暴露（仅绑 127.0.0.1，公网不可达）
+#
+# 用法（在 goim-deploy 目录下）：
+#
+#   # 临时暴露：把 6 个中间件的端口映射到宿主机回环地址
+#   docker compose -f docker-compose.yml -f docker-compose.ops.yml up -d
+#
+#   # 用完收回：仅用主文件重建中间件容器，数据不丢（data/ 是 bind mount）
+#   docker compose up -d --force-recreate etcd redis mongo mysql kafka rustfs
+#
+#   # 或用运维脚本：
+#   bash scripts/ops.sh expose on
+#   bash scripts/ops.sh expose off
+#
+# 安全说明：这里的所有端口都只绑 127.0.0.1，外部无法直接访问。
+# 需要 GUI 客户端（Navicat / DataGrip / Studio 3T / Redis Insight）时，
+# 从本地机器用 SSH 隧道转发到 127.0.0.1:<端口> 即可。
+# ---------------------------------------------------------------------------
+
+services:
+  etcd:
+    ports:
+      - "127.0.0.1:12379:2379"
+
+  redis:
+    ports:
+      - "127.0.0.1:16379:6379"
+
+  mongo:
+    ports:
+      - "127.0.0.1:27017:27017"
+
+  mysql:
+    ports:
+      - "127.0.0.1:13306:3306"
+
+  kafka:
+    ports:
+      - "127.0.0.1:9092:9092"
+
+  # RustFS 控制台 9001 已在主文件里只绑 127.0.0.1，这里补 S3 API 端口
+  rustfs:
+    ports:
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:9001:9001"

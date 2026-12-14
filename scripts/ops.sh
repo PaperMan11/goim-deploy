@@ -52,6 +52,9 @@ goim 单机运维脚本
   health                健康巡检，存在异常时返回非 0
   doctor                部署前置自检（.env / 证书 / 磁盘 / ulimit / 内核参数）
   backup                执行一次备份（scripts/backup.sh）
+  expose on             临时暴露 6 个中间件端口到宿主机 127.0.0.1
+  expose off            收回端口（仅重建中间件容器，数据不丢）
+  connect <中间件>      打印连接参数、隧道命令与 GUI 客户端连法（etcd|redis|mongo|mysql|kafka|rustfs）
   exec <服务> <命令...> 在容器内执行命令
   pull                  拉取中间件镜像
   down [--volumes]      删除容器与网络（保留数据目录）
@@ -355,6 +358,189 @@ cmd_down() {
 }
 
 # ---------------------------------------------------------------------------
+# 运维端口暴露：叠加 docker-compose.ops.yml，所有端口仅绑 127.0.0.1
+# ---------------------------------------------------------------------------
+cmd_expose() {
+  local action="${1:-}"
+  case "$action" in
+    on)
+      echo "==> 临时暴露中间件端口（仅绑 127.0.0.1）"
+      "${DC[@]}" -f docker-compose.yml -f docker-compose.ops.yml up -d \
+        etcd redis mongo mysql kafka rustfs
+      echo
+      echo "暴露端口一览："
+      echo "  etcd   → 127.0.0.1:12379   容器 2379"
+      echo "  redis  → 127.0.0.1:16379   容器 6379"
+      echo "  mongo  → 127.0.0.1:27017   容器 27017"
+      echo "  mysql  → 127.0.0.1:13306   容器 3306"
+      echo "  kafka  → 127.0.0.1:9092    容器 9092"
+      echo "  rustfs S3 → 127.0.0.1:19000  容器 9000"
+      echo "  rustfs 控制台 → 127.0.0.1:9001  容器 9001"
+      echo
+      echo "用完收回：bash scripts/ops.sh expose off"
+      ;;
+    off)
+      echo "==> 收回暴露端口（重建中间件容器，data/ 不丢）"
+      # --wait / --timeout 用于等所有目标容器变成 healthy，避免 Kafka 等慢启动被 health 误报
+      # Compose v2.20+ 才支持；用 shim 探测，不支持就降级为固定 sleep
+      local up_args=(-d --force-recreate etcd redis mongo mysql kafka rustfs)
+      if "${DC[@]}" up --help 2>&1 | grep -q -- '--wait'; then
+        up_args+=(--wait --timeout 120)
+        if "${DC[@]}" up "${up_args[@]}"; then
+          echo "全部中间件已回到 healthy"
+        else
+          echo "⚠️  等待健康检查超时（某服务 120s 内未变 healthy）；容器已重建完成，稍后 bash scripts/ops.sh health 再确认" >&2
+        fi
+      else
+        "${DC[@]}" up -d --force-recreate etcd redis mongo mysql kafka rustfs
+        echo "⚠️  当前 compose 不支持 --wait，sleep 10s 后再 bash scripts/ops.sh health 确认" >&2
+        sleep 10
+      fi
+      ;;
+    *)
+      die "用法：bash scripts/ops.sh expose on|off"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# 打印中间件连接参数、隧道命令与 GUI 客户端连法
+# ---------------------------------------------------------------------------
+cmd_connect() {
+  local svc="${1:-}"
+  [ -n "$svc" ] || die "用法：bash scripts/ops.sh connect <中间件>（etcd|redis|mongo|mysql|kafka|rustfs）"
+  case "$svc" in
+    etcd | redis | mongo | mysql | kafka | rustfs) ;;
+    *) die "不支持的中间件：$svc（可用：etcd redis mongo mysql kafka rustfs）" ;;
+  esac
+
+  # 加载 .env 变量
+  if [ -f .env ]; then
+    set -a; # shellcheck disable=SC1091
+    . ./.env; set +a
+  fi
+
+  local container=""
+  if [ "${#DC[@]}" -gt 0 ]; then
+    container="$("${DC[@]}" ps -q "$svc" 2>/dev/null | head -n1 || true)"
+  fi
+  if [ -z "$container" ]; then
+    echo "⚠️  $svc 容器未运行（或未找到 docker compose）；先 bash scripts/ops.sh start $svc" >&2
+  fi
+
+  local ops_file="docker-compose.ops.yml"
+  local tunnel_hint="（需先 bash scripts/ops.sh expose on，再从本地建隧道）"
+
+  echo "====  $svc  ===="
+  echo
+
+  case "$svc" in
+    mysql)
+      echo "容器内操作："
+      echo "  bash scripts/ops.sh exec mysql sh -c 'mysql -u\"\$MYSQL_USER\" -p\"\$MYSQL_PASSWORD\" \"\$MYSQL_DATABASE\"'"
+      echo "  bash scripts/ops.sh exec mysql sh -c 'mysql -uroot -p\"\$MYSQL_ROOT_PASSWORD\" -e \"SHOW DATABASES\"'"
+      echo
+      echo "宿主回环端口：127.0.0.1:13306"
+      echo "SSH 隧道（本地 → 宿主）：$tunnel_hint"
+      echo "  ssh -N -L 13306:127.0.0.1:13306 <user>@<VM_IP>"
+      echo
+      echo "GUI 客户端（Navicat / DataGrip / DBeaver）："
+      echo "  Host       : 127.0.0.1"
+      echo "  Port       : 13306"
+      echo "  Username   : ${MYSQL_USER:-<MYSQL_USER>}"
+      echo "  Password   : ${MYSQL_PASSWORD:-<MYSQL_PASSWORD>}"
+      echo "  Database   : ${MYSQL_DATABASE:-<MYSQL_DATABASE>}"
+      ;;
+
+    mongo)
+      echo "容器内操作："
+      echo "  bash scripts/ops.sh exec mongo sh -c 'mongosh -u\"\$MONGO_INITDB_ROOT_USERNAME\" -p\"\$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin'"
+      echo
+      echo "宿主回环端口：127.0.0.1:27017"
+      echo "SSH 隧道（本地 → 宿主）：$tunnel_hint"
+      echo "  ssh -N -L 27017:127.0.0.1:27017 <user>@<VM_IP>"
+      echo
+      echo "GUI 客户端（Studio 3T / Compass）："
+      echo "  Host               : 127.0.0.1"
+      echo "  Port               : 27017"
+      echo "  Username           : ${MONGO_USER:-<MONGO_USER>}"
+      echo "  Password           : ${MONGO_PASSWORD:-<MONGO_PASSWORD>}"
+      echo "  Authentication DB  : admin  ← 必须填 admin"
+      ;;
+
+    redis)
+      echo "容器内操作："
+      echo "  bash scripts/ops.sh exec redis sh -c 'redis-cli --no-auth-warning -a \"\$REDIS_PASSWORD\"'"
+      echo
+      echo "宿主回环端口：127.0.0.1:16379"
+      echo "SSH 隧道（本地 → 宿主）：$tunnel_hint"
+      echo "  ssh -N -L 16379:127.0.0.1:16379 <user>@<VM_IP>"
+      echo
+      echo "GUI 客户端（Redis Insight / Another Redis Desktop Manager）："
+      echo "  Host    : 127.0.0.1"
+      echo "  Port    : 16379"
+      echo "  Password: ${REDIS_PASSWORD:-<REDIS_PASSWORD>}"
+      echo "  Username: （留空）"
+      ;;
+
+    etcd)
+      echo "（无认证，仅内部使用）"
+      echo "容器内操作："
+      echo "  bash scripts/ops.sh exec etcd etcdctl --endpoints=http://127.0.0.1:2379 endpoint health"
+      echo "  bash scripts/ops.sh exec etcd etcdctl --endpoints=http://127.0.0.1:2379 get --prefix / --keys-only"
+      echo
+      echo "宿主回环端口：127.0.0.1:12379"
+      echo "SSH 隧道（本地 → 宿主）：$tunnel_hint"
+      echo "  ssh -N -L 12379:127.0.0.1:12379 <user>@<VM_IP>"
+      echo
+      echo "GUI 客户端（etcdkeeper / etcd explorer）："
+      echo "  Endpoint: http://127.0.0.1:12379"
+      ;;
+
+    kafka)
+      echo "（无认证，PLAINTEXT 监听器）"
+      echo "容器内操作："
+      echo "  bash scripts/ops.sh exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+      echo "  bash scripts/ops.sh exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --all-groups --describe"
+      echo
+      echo "宿主回环端口：127.0.0.1:9092"
+      echo "SSH 隧道（本地 → 宿主）：$tunnel_hint"
+      echo "  ssh -N -L 9092:127.0.0.1:9092 <user>@<VM_IP>"
+      echo
+      echo "⚠️  连接前必须在【本地】加 hosts（advertised.listeners 固定为 kafka:9092）："
+      echo "    127.0.0.1  kafka"
+      echo "  Windows：编辑 C:\\Windows\\System32\\drivers\\etc\\hosts（需管理员）"
+      echo "  Linux  ：sudo sh -c 'echo 127.0.0.1 kafka >> /etc/hosts'"
+      echo
+      echo "GUI 客户端（Offset Explorer / AKHQ / UI for Apache Kafka）："
+      echo "  Bootstrap server: kafka:9092   ← 主机名 kafka（靠 hosts 落到隧道）"
+      ;;
+
+    rustfs)
+      echo "容器内操作："
+      echo "  bash scripts/ops.sh exec rustfs sh -c 'curl -s http://127.0.0.1:9000/health/ready'"
+      echo "  bash scripts/ops.sh exec rustfs sh -c 'mc alias set local http://127.0.0.1:9000 \"\$RUSTFS_ACCESS_KEY\" \"\$RUSTFS_SECRET_KEY\" && mc ls local'"
+      echo
+      echo "宿主回环端口："
+      echo "  S3 API      : 127.0.0.1:19000"
+      echo "  Web 控制台  : 127.0.0.1:9001   （主文件已只绑 127.0.0.1，隧道可选）"
+      echo
+      echo "SSH 隧道（本地 → 宿主）："
+      echo "  ssh -N -L 19000:127.0.0.1:19000 -L 9001:127.0.0.1:9001 <user>@<VM_IP>"
+      echo
+      echo "GUI 客户端："
+      echo "  控制台浏览器  : http://127.0.0.1:9001  登录用 RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY"
+      echo "  S3 客户端(mc) : mc alias set ops http://127.0.0.1:19000 ${RUSTFS_ACCESS_KEY:-<RUSTFS_ACCESS_KEY>} ${RUSTFS_SECRET_KEY:-<RUSTFS_SECRET_KEY>}"
+      echo "  S3 客户端(aws): aws s3 --endpoint-url=http://127.0.0.1:19000 ls s3://"
+      echo "  预签名 URL 验证不要走这个端口（Host 会变），直接用线上 https://files.<域名>/"
+      ;;
+  esac
+
+  echo
+  echo "ops 文件：$ops_file（叠加它只影响中间件端口，不动应用）"
+}
+
+# ---------------------------------------------------------------------------
 main() {
   local cmd="${1:-help}"
   if [ $# -gt 0 ]; then
@@ -365,7 +551,12 @@ main() {
     help | -h | --help) usage; return 0 ;;
     list | ls) cmd_list; return 0 ;;
     doctor) cmd_doctor; return 0 ;;
-    status | start | stop | restart | logs | upgrade | upgrade-all | health | backup | exec | pull | down) ;;
+    # connect 不强制要求 Docker（容器没跑也能打印静态连接参数）
+    connect)
+      cmd_connect "$@"
+      return 0
+      ;;
+    status | start | stop | restart | logs | upgrade | upgrade-all | health | backup | expose | exec | pull | down) ;;
     *)
       echo "未知命令：$cmd" >&2
       echo >&2
@@ -386,6 +577,7 @@ main() {
     upgrade-all) cmd_upgrade_all ;;
     health) cmd_health ;;
     backup) bash scripts/backup.sh ;;
+    expose) cmd_expose "$@" ;;
     exec) cmd_exec "$@" ;;
     pull) cmd_pull ;;
     down) cmd_down "$@" ;;
