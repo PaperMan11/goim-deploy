@@ -17,6 +17,13 @@ Prometheus:
   Host: 0.0.0.0
   Port: 28040
   Path: /metrics
+# 链路追踪：服务间调用默认 1.0，但 go-zero 用的是 ParentBased 采样，
+# 实际是否记录跟随上游（im-api 采到的那 10% 才会落库）。
+Telemetry:
+  Name: msg.rpc
+  Endpoint: ${OTEL_ENDPOINT}
+  Batcher: otlpgrpc
+  Sampler: ${OTEL_SAMPLER_RPC}
 
 Redis:
   Host: ${REDIS_ADDR}
@@ -39,6 +46,11 @@ MsgTransferProducer:
     - ${KAFKA_BROKERS}
   Topic: msg-transfer-topic
   GroupID: msg-transfer-group
+  # 攒批参数：kafka-go 默认 BatchTimeout=1s，send_msg 会固定多等约 1s。
+  # 调小 BatchTimeout 换低延迟，BatchSize/BatchBytes 决定高并发下的吞吐上限。
+  BatchSize: ${KAFKA_PRODUCER_BATCH_SIZE}
+  BatchTimeout: ${KAFKA_PRODUCER_BATCH_TIMEOUT}
+  BatchBytes: ${KAFKA_PRODUCER_BATCH_BYTES}
 
 # 用户消息同步落库成功后投递（携带 seq），im-push 消费下发
 MsgPushProducer:
@@ -46,6 +58,9 @@ MsgPushProducer:
     - ${KAFKA_BROKERS}
   Topic: msg-push-topic
   GroupID: msg-push-group
+  BatchSize: ${KAFKA_PRODUCER_BATCH_SIZE}
+  BatchTimeout: ${KAFKA_PRODUCER_BATCH_TIMEOUT}
+  BatchBytes: ${KAFKA_PRODUCER_BATCH_BYTES}
 
 SendMsgNeedRelationVerify: false
 

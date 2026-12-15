@@ -17,6 +17,12 @@ Prometheus:
   Host: 0.0.0.0
   Port: 28070
   Path: /metrics
+# 链路追踪：Name 与顶层 Name 一致（全局唯一）；采样统一由 OTEL_SAMPLER_RPC 注入
+Telemetry:
+  Name: third.rpc
+  Endpoint: ${OTEL_ENDPOINT}
+  Batcher: otlpgrpc
+  Sampler: ${OTEL_SAMPLER_RPC}
 
 # RustFS / S3 兼容对象存储。
 # 预签名 URL 由 Endpoint 参与签名，因此 Endpoint 必须是浏览器可达的 https 域名，

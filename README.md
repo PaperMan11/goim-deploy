@@ -12,6 +12,7 @@
 | business | `business-api`、`business-cron`、`business-migrate` | 同镜像三入口；`business-migrate` 为一次性迁移容器 |
 | 中间件 | `etcd`、`kafka`、`mongo`、`redis`、`mysql`、`rustfs` | 全部只在容器网络内，仅 Nginx 暴露 80/443 |
 | 初始化 | `kafka-init`、`rustfs-init` | 一次性：预建 4 个 topic、2 个 bucket，并开放 `public/` 前缀匿名读 |
+| 可观测性 | `jaeger` | Jaeger all-in-one：收 OTLP `4317` 的 span，UI `16686`。**内存存储、重启即丢**；不发布到宿主，需 `ops.sh expose on` 后走 SSH 隧道 |
 
 ```
 goim-deploy/
@@ -127,6 +128,7 @@ docker compose logs -f im-api msggateway business-api nginx
 ## 6. 启动顺序（compose 自动处理）
 
 ```
+jaeger                                        (独立，无 depends_on：追踪不可用不阻塞业务)
 etcd / redis / mysql / mongo / kafka / rustfs  (healthcheck)
   -> kafka-init / rustfs-init                   (completed)
   -> business-migrate                           (completed)
@@ -188,7 +190,7 @@ bash scripts/deploy.sh
 
 ## 9. 资源与扩容
 
-compose 已按 4C8G 分配 `mem_limit` / `cpus`（合计约 7G 硬上限），并为每个容器配置 json-file 日志轮转（10m × 3）。达到以下任一阈值就应拆分或升配：
+compose 已按 4C8G 分配 `mem_limit` / `cpus`（合计约 7G 硬上限，加入 Jaeger 后总量不变：Kafka `1536m -> 1280m`，让出的 256m 给 `jaeger` 的 `256m/96m`），并为每个容器配置 json-file 日志轮转（10m × 3）。达到以下任一阈值就应拆分或升配：
 
 | 信号 | 阈值 | 先做什么 |
 |---|---|---|
@@ -209,11 +211,53 @@ compose 已按 4C8G 分配 `mem_limit` / `cpus`（合计约 7G 硬上限），�
 | `business-api` unhealthy | `readyz` 依赖 MySQL+Redis；检查 `GOIM_BIZ_MYSQL__DSN` |
 | WS 连不上 | 确认 `/ws` 的 Upgrade 头与 3600s 超时；确认安全组只开 443 而非直连 50001 |
 | Mongo 启动失败 | 宿主机未设置 `vm.max_map_count=262144`，执行 `scripts/host-tuning.sh` |
+| Jaeger 里查不到 trace / 只有单服务 span | ① `docker compose ps jaeger` 是否 healthy；② 该服务模板里是否带 `Telemetry`（12 个服务模板均已带）；③ 采样率是概率采样，`OTEL_SAMPLER_ENTRY=0.1` 时 10 次请求才落 1 条，压测时先临时调到 1.0；④ WS 消息级 span 默认关闭（`WS_MSG_TRACE_SAMPLE=0`），排障时再临时调高 |
 
 ## 11. 安全清单
 
 - `nginx/certs`、`.env`、`data/`、`backups/` 均不入库（见 `.gitignore`）。
 - 中间件不映射公网端口；RustFS 控制台只绑 `127.0.0.1:9001`，用 SSH 隧道访问。
+- Jaeger 的 UI(`16686`) 与 OTLP(`4317`) 同样只在 `docker-compose.ops.yml` 里绑 `127.0.0.1`，主文件不发布任何端口。
 - 首次上线后轮换 `.env` 中所有 `CHANGE_ME_*`（`init-env.sh` 已自动生成随机值）。
 - 对象存储 AccessKey 目前复用 RustFS 根账号，规模化后应为 goim/business 各建最小权限用户。
 - 定期执行 `docker compose pull` 更新中间件镜像，并做好备份后再升级。
+
+## 12. 链路追踪（Jaeger all-in-one）
+
+### 12.1 现状与范围
+
+| 项 | 值 |
+|---|---|
+| 后端 | `jaegertracing/all-in-one`（collector + query + UI 单进程），OTLP/gRPC `jaeger:4317`，UI `16686` |
+| 存储 | `SPAN_STORAGE_TYPE=memory` + `MEMORY_MAX_TRACES`（默认 5000）：**只进内存、重启即丢**，超限淘汰最旧 |
+| 已接入 | 全部 12 个进程（`im-api`、`im-msggateway`、7 个 RPC、`im-msgtransfer`、`im-push`、`im-cron`）的配置模板都带 `Telemetry` 块；`im-api -> auth/msg/user.rpc -> mongo` 与 `msg.rpc -> kafka -> im-msgtransfer -> im-push` 均为同一条 trace |
+| 采样 | `OTEL_SAMPLER_ENTRY=0.1`（im-api）/ `OTEL_SAMPLER_GATEWAY=0.05`（WS 网关）/ `OTEL_SAMPLER_RPC=1.0`（RPC 与后台消费者，`ParentBased` 实际跟随上游）；WS 消息级 span 另有 `WS_MSG_TRACE_SAMPLE`（默认 0=关闭），只保留握手/鉴权/上线/断连/心跳超时等连接级事件 |
+| 注入方式 | `Telemetry` 块由 go-zero 的 `service.ServiceConf.SetUp()` 自动拉起，**不需要任何 interceptor 代码** |
+
+### 12.2 存储取舍（什么时候该换）
+
+| 场景 | 存储 | 代价 |
+|---|---|---|
+| 单机演示 / 单次排障回溯 | **memory（当前）** | 重启或 `expose off` 重建即清空；最多留 5000 条 trace |
+| 需要跨重启保留 1–3 天 | badger（`SPAN_STORAGE_TYPE=badger` + volume） | 多一份磁盘 IO，`mem_limit` 建议提到 512m |
+| 周级保留 / 大体量检索 | ES / Cassandra | 单机编排不再适用，需独立机器 |
+
+### 12.3 怎么看链路
+
+```bash
+bash scripts/ops.sh expose on                     # 端口绑定到 127.0.0.1
+ssh -N -L 16686:127.0.0.1:16686 <user>@<VM_IP>    # 本地建隧道
+# 浏览器打开 http://127.0.0.1:16686 ，Service 选 im-api / msg.rpc
+```
+
+验证一条链路是否连通：
+
+```bash
+docker compose logs --tail=50 im-api | grep trace=     # 日志里的 trace= 就是 Jaeger 的 traceID
+```
+
+### 12.4 注意事项
+
+- Jaeger 不可用时**不影响业务启动**（OTLP 是 lazy dial），各服务只会持续打 `[otel] error` 日志；
+- 改 `.env` 里的 `OTEL_*` 后必须重建对应容器（entrypoint 才会重新渲染模板）：`docker compose up -d --force-recreate im-api msg-rpc msggateway`；
+- 新增服务接入：在 `goim/config/<service>.yaml.tpl` 里照抄 `Telemetry` 块，改 `Name` 与采样变量即可，**无需改代码**。

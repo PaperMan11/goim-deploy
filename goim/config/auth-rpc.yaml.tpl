@@ -17,6 +17,12 @@ Prometheus:
   Host: 0.0.0.0
   Port: 28010
   Path: /metrics
+# 链路追踪：Name 与顶层 Name 一致（全局唯一）；采样统一由 OTEL_SAMPLER_RPC 注入
+Telemetry:
+  Name: auth.rpc
+  Endpoint: ${OTEL_ENDPOINT}
+  Batcher: otlpgrpc
+  Sampler: ${OTEL_SAMPLER_RPC}
 
 Redis:
   Host: ${REDIS_ADDR}

@@ -23,6 +23,11 @@ x-goim-env: &goim-env
   MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
   ETCD_ADDR: etcd:2379
   KAFKA_BROKERS: kafka:9092
+  # Kafka 生产者攒批参数（被 msg-rpc / im-msgtransfer / im-push 的模板引用，
+  # 只有作为生产者的配置块生效）：低延迟优先的默认值，语义见 .env.example
+  KAFKA_PRODUCER_BATCH_SIZE: ${KAFKA_PRODUCER_BATCH_SIZE:-100}
+  KAFKA_PRODUCER_BATCH_TIMEOUT: ${KAFKA_PRODUCER_BATCH_TIMEOUT:-5ms}
+  KAFKA_PRODUCER_BATCH_BYTES: ${KAFKA_PRODUCER_BATCH_BYTES:-1048576}
   S3_ENDPOINT: ${FILES_ORIGIN}
   S3_PUBLIC_ENDPOINT: ${FILES_ORIGIN}
   S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
@@ -30,6 +35,14 @@ x-goim-env: &goim-env
   S3_BUCKET: ${RUSTFS_BUCKET_IM}
   ADMIN_SECRET: ${ADMIN_SECRET}
   JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+  # 链路追踪（12 个服务模板均引用；未被模板引用的服务会忽略这些变量）
+  # otel 是可选组件：jaeger 不可用时进程照常启动，只打 [otel] error 日志
+  OTEL_ENDPOINT: ${OTEL_ENDPOINT:-jaeger:4317}
+  OTEL_SAMPLER_ENTRY: ${OTEL_SAMPLER_ENTRY:-0.1}
+  OTEL_SAMPLER_GATEWAY: ${OTEL_SAMPLER_GATEWAY:-0.05}
+  OTEL_SAMPLER_RPC: ${OTEL_SAMPLER_RPC:-1.0}
+  # WS 网关消息级 span 采样比例：0=关闭（默认），仅排障时临时调高
+  WS_MSG_TRACE_SAMPLE: ${WS_MSG_TRACE_SAMPLE:-0}
 
 x-goim-build: &goim-build
   context: ..
@@ -179,7 +192,9 @@ services:
     networks: [goim]
     # 以 root 运行，避免绑定目录属主与镜像内 appuser 不一致导致无法写日志段
     user: "0:0"
-    mem_limit: 1536m
+    # 1536m -> 1280m：让出 256m 给 jaeger（整机 mem_limit 合计不变）。
+    # heap 仍是 -Xmx512m，余下 768m 覆盖直接内存 + 日志段页缓存，够单机 4 分区用。
+    mem_limit: 1280m
     mem_reservation: 768m
     cpus: 1.0
     environment:
@@ -281,6 +296,35 @@ services:
         rc bucket create -p "local/$$RUSTFS_BUCKET_BIZ"
         rc bucket anonymous set download "local/$$RUSTFS_BUCKET_IM/public"
         rc bucket anonymous set download "local/$$RUSTFS_BUCKET_BIZ/public"
+
+  # ---------------------------------------------------------------------------
+  # 可观测性：链路追踪后端（Jaeger all-in-one = collector + query + UI 单进程）
+  # ---------------------------------------------------------------------------
+  # 存储取舍：SPAN_STORAGE_TYPE=memory，即"只进内存、重启全丢"，换来零磁盘 IO 与最简运维，
+  # 适合单机演示/排障（配合 0.05~0.1 采样，几千条 trace 足够定位一次请求）。
+  #   - 需要跨重启保留 / 天级回溯  -> 换 badger（加 volume，需额外磁盘与内存，limit 提到 512m+）
+  #   - 需要周级保留 / 大体量检索  -> 换 ES/Cassandra（单机编排不再适用，应独立机器）
+  # 端口：16686 UI、4317 OTLP gRPC、4318 OTLP HTTP、14269 admin，全部只在容器网络内；
+  #      宿主机侧只允许 127.0.0.1 暴露（见 docker-compose.ops.yml / scripts/ops.sh expose on）。
+  jaeger:
+    # 若该 tag 拉取失败，可退回 1.60.0 / 1.57.0，OTLP 端口与存储参数一致
+    image: jaegertracing/all-in-one:1.62.0
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [goim]
+    mem_limit: 256m
+    mem_reservation: 96m
+    cpus: 0.25
+    environment:
+      SPAN_STORAGE_TYPE: memory
+      # 内存存储上限：最多保留 N 条 trace，超出淘汰最旧的，防止无界增长把容器撑爆
+      MEMORY_MAX_TRACES: ${JAEGER_MEMORY_MAX_TRACES:-5000}
+      # 1.4x~1.x 需要显式开启 OTLP 接收；显式写上对高版本无副作用
+      COLLECTOR_OTLP_ENABLED: "true"
+    healthcheck:
+      # UI 根路径 200 即说明 query 服务可用（镜像基于 alpine，自带 busybox wget）
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:16686/ || exit 1"]
+      <<: *default-healthcheck
 
   # ---------------------------------------------------------------------------
   # goim RPC（7 个）

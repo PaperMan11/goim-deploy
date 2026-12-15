@@ -144,6 +144,7 @@ timedatectl status
 | 18010–18070 | 7 个 goim RPC |
 | 11010–11050 / 28010–28070 | Prometheus 指标 |
 | 18880 / 50001 / 18180 / 18181 | im-api / WS 网关 / business-api / business 探针 |
+| 16686 / 4317 | Jaeger UI / OTLP（仅在 `docker-compose.ops.yml` 里绑 `127.0.0.1`，主文件不发布） |
 
 启用 ufw：
 
@@ -502,6 +503,11 @@ FILES_ORIGIN=https://<文件域名>
 | `ADMIN_SECRET` | auth.rpc 与 business 之间的管理员共享密钥，**两边必须一致** | 自动生成 |
 | `BIZ_JWT_SECRET` | business 自己签发的登录 JWT（≥16 字符） | 自动生成 |
 | `IM_ADMIN_USER_ID` | business 调 im-api 时用的 IM 管理员账号 ID（默认 `imAdmin`） | 保持默认或记住它 |
+| `OTEL_ENDPOINT` | span 上报地址，OTLP/gRPC，默认 `jaeger:4317`（容器网络内） | 一般不改 |
+| `OTEL_SAMPLER_ENTRY` | im-api 采样率，默认 `0.1`；决定整条链路的采样量 | 压测/排障时临时调 `1.0` |
+| `OTEL_SAMPLER_GATEWAY` | im-msggateway 采样率，默认 `0.05`（WS 消息量最大） | 一般不改 |
+| `OTEL_SAMPLER_RPC` | msg.rpc 等 RPC 采样率，默认 `1.0`（`ParentBased` 实际跟随上游） | 一般不改 |
+| `JAEGER_MEMORY_MAX_TRACES` | Jaeger 内存存储最多保留的 trace 条数，默认 `5000` | 内存紧张时调小 |
 | `BACKUP_RCLONE_REMOTE` | 可选，配置后备份会额外上传异地 | 可选 |
 
 > **密码只能用字母数字**：`MONGO_URI` 和 MySQL DSN 是字符串直接拼接，带 `@ : / ? #` 等字符需要 URL 编码，容易踩坑。`init-env.sh` 生成的是纯十六进制，天然安全。
@@ -884,6 +890,29 @@ docker compose exec business-api wget -qO- http://127.0.0.1:18181/readyz
 docker compose exec msggateway wget -qO- http://127.0.0.1:11030/metrics | head -n 3
 ```
 
+### 9.7 链路追踪（Jaeger）
+
+```bash
+# 1) 后端与模板渲染是否生效（容器内配置里应能看到已渲染的 Endpoint/采样率）
+docker compose ps jaeger
+docker compose exec im-api sh -c 'grep -A5 "^Telemetry" /app/etc/im-api.yaml'
+docker compose exec msg-rpc sh -c 'grep -A5 "^Telemetry" /app/etc/msg-rpc.yaml'
+
+# 2) 入口层必须已起 HTTP span：发一次业务请求
+curl -fsS -X POST https://<CHAT_DOMAIN>/api/v1/... -H 'operationID: trace-verify' ...
+
+# 3) 日志里应带 trace 字段，值即 Jaeger 的 traceID
+docker compose logs --tail=100 im-api | grep -m1 'trace='
+
+# 4) 看链路（先 expose on，再建隧道）
+bash scripts/ops.sh expose on
+ssh -N -L 16686:127.0.0.1:16686 <user>@<VM_IP>
+# 浏览器 http://127.0.0.1:16686 → Service 选 im-api → Find Traces
+```
+
+> 12 个服务模板均已带 `Telemetry`，链路可贯穿 `im-api -> RPC -> kafka -> im-msgtransfer / im-push`；若某一段断掉，优先查该服务容器的 `/app/etc/*.yaml` 里 `Telemetry.Endpoint` 是否渲染成了空值（entrypoint 白名单漏变量时会出现）。
+> WS 网关的消息级 span 默认关闭（`WS_MSG_TRACE_SAMPLE=0`），排障时临时调到 `1.0` 并与 `OTEL_SAMPLER_GATEWAY` 一起调高。
+
 ---
 
 ## 10. 日常运维
@@ -992,7 +1021,9 @@ free -h
 swapon --show
 ```
 
-处理：确认主机 ≥8G、swap 已开；必要时下调 `docker-compose.yml` 中 Kafka/Mongo 的 `mem_limit`，或升配。
+处理：确认主机 ≥8G、swap 已开；必要时继续下调 `docker-compose.yml` 中 Kafka（当前 1280m）/Mongo（1200m）的 `mem_limit`，或升配。
+注意：加入 Jaeger 时已经从 Kafka 让出 256m（`1536m -> 1280m`），整机 `mem_limit` 合计没有增加；
+若 OOM 的是 `jaeger` 自身，先把 `JAEGER_MEMORY_MAX_TRACES` 调小、把采样率降到 `0.01`，再考虑提 `mem_limit`。
 
 #### 容器起不来 / 一直 restarting
 
@@ -1151,7 +1182,7 @@ curl -i -N --http1.1 --max-time 6 \
 
 ### 10.4 安全清单
 
-- 公网只开 22 / 80 / 443；RustFS 控制台只走 SSH 隧道；
+- 公网只开 22 / 80 / 443；RustFS 控制台只走 SSH 隧道；Jaeger UI(16686) 与 OTLP(4317) 同样只在 ops 文件里绑 `127.0.0.1`；
 - `.env`、`nginx/certs`、`data/`、`backups/` 权限收紧（`.env` 已是 `600`）；
 - 首次上线后不要保留任何 `CHANGE_ME_*`；
 - SSH 建议禁用密码登录、改用密钥，并用 `ufw limit 22/tcp` 或安全组限制来源；

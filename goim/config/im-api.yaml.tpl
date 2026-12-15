@@ -12,6 +12,14 @@ Prometheus:
   Host: 0.0.0.0
   Port: 11010
   Path: /metrics
+# 链路追踪：go-zero 的 Telemetry 块由 service.ServiceConf.SetUp() 自动拉起，
+# 无需任何 interceptor 代码；Name 与顶层 Name 保持一致，保证服务可区分。
+# 采样率参数化（OTEL_SAMPLER_ENTRY）：入口层是采样总量的主约束。
+Telemetry:
+  Name: im-api
+  Endpoint: ${OTEL_ENDPOINT}
+  Batcher: otlpgrpc
+  Sampler: ${OTEL_SAMPLER_ENTRY}
 
 Redis:
   Host: ${REDIS_ADDR}

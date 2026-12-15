@@ -10,6 +10,12 @@ Prometheus:
   Host: 0.0.0.0
   Port: 11040
   Path: /metrics
+# 链路追踪：Name 与顶层 Name 一致（全局唯一）；采样统一由 OTEL_SAMPLER_RPC 注入
+Telemetry:
+  Name: im-msgtransfer
+  Endpoint: ${OTEL_ENDPOINT}
+  Batcher: otlpgrpc
+  Sampler: ${OTEL_SAMPLER_RPC}
 
 MsgTransferConsumer:
   Brokers:
@@ -33,12 +39,20 @@ MsgPersistentTopic:
   MaxBytes: 1048576
   Processors: 4
   Consumers: 1
+  # 本块同时作为 msg-persist-topic 的生产者配置：攒批窗口压到毫秒级，
+  # 避免 kafka-go 默认 BatchTimeout=1s 把单条消息延迟拖到秒级
+  BatchSize: ${KAFKA_PRODUCER_BATCH_SIZE}
+  BatchTimeout: ${KAFKA_PRODUCER_BATCH_TIMEOUT}
+  BatchBytes: ${KAFKA_PRODUCER_BATCH_BYTES}
 
 MsgPushProducer:
   Brokers:
     - ${KAFKA_BROKERS}
   Topic: msg-push-topic
   GroupID: msg-push-group
+  BatchSize: ${KAFKA_PRODUCER_BATCH_SIZE}
+  BatchTimeout: ${KAFKA_PRODUCER_BATCH_TIMEOUT}
+  BatchBytes: ${KAFKA_PRODUCER_BATCH_BYTES}
 
 Redis:
   Host: ${REDIS_ADDR}

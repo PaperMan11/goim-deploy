@@ -3,11 +3,12 @@
 #
 # 用法（在 goim-deploy 目录下）：
 #
-#   # 临时暴露：把 6 个中间件的端口映射到宿主机回环地址
+#   # 临时暴露：把 6 个中间件 + jaeger 的端口映射到宿主机回环地址
 #   docker compose -f docker-compose.yml -f docker-compose.ops.yml up -d
 #
 #   # 用完收回：仅用主文件重建中间件容器，数据不丢（data/ 是 bind mount）
-#   docker compose up -d --force-recreate etcd redis mongo mysql kafka rustfs
+#   # 注意：jaeger 是内存存储，重建后历史 trace 会清空（这是 M0 的既定取舍）
+#   docker compose up -d --force-recreate etcd redis mongo mysql kafka rustfs jaeger
 #
 #   # 或用运维脚本：
 #   bash scripts/ops.sh expose on
@@ -44,3 +45,11 @@ services:
     ports:
       - "127.0.0.1:19000:9000"
       - "127.0.0.1:9001:9001"
+
+  # Jaeger：只放 UI 与 OTLP 两个必要端口，且一律绑回环。
+  # UI 用 SSH 隧道访问：ssh -N -L 16686:127.0.0.1:16686 <user>@<VM_IP>
+  # 4317 仅供宿主机上的本地程序直发 span（goim 容器走容器网络 jaeger:4317，无需此映射）
+  jaeger:
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4317:4317"

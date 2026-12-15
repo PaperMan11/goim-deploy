@@ -27,12 +27,13 @@ require_docker() {
 # 服务分组（与 docker-compose.yml 保持一致）
 # ---------------------------------------------------------------------------
 MIDDLEWARE=(etcd redis mongo mysql kafka rustfs)
+OBSERVABILITY=(jaeger)
 GOIM_RPC=(auth-rpc conversation-rpc group-rpc msg-rpc relation-rpc user-rpc third-rpc)
 GOIM_APP=(im-api msggateway msgtransfer push cron)
 BUSINESS=(business-api business-cron)
 ACCESS=(nginx)
 ONESHOT=(kafka-init rustfs-init business-migrate)
-ALL_SERVICES=("${MIDDLEWARE[@]}" "${GOIM_RPC[@]}" "${GOIM_APP[@]}" "${BUSINESS[@]}" "${ACCESS[@]}" "${ONESHOT[@]}")
+ALL_SERVICES=("${MIDDLEWARE[@]}" "${OBSERVABILITY[@]}" "${GOIM_RPC[@]}" "${GOIM_APP[@]}" "${BUSINESS[@]}" "${ACCESS[@]}" "${ONESHOT[@]}")
 
 usage() {
   cat <<'EOF'
@@ -52,8 +53,8 @@ goim 单机运维脚本
   health                健康巡检，存在异常时返回非 0
   doctor                部署前置自检（.env / 证书 / 磁盘 / ulimit / 内核参数）
   backup                执行一次备份（scripts/backup.sh）
-  expose on             临时暴露 6 个中间件端口到宿主机 127.0.0.1
-  expose off            收回端口（仅重建中间件容器，数据不丢）
+  expose on             临时暴露中间件与 jaeger 端口到宿主机 127.0.0.1
+  expose off            收回端口（重建中间件容器，数据不丢；jaeger 历史 trace 会清空）
   connect <中间件>      打印连接参数、隧道命令与 GUI 客户端连法（etcd|redis|mongo|mysql|kafka|rustfs）
   exec <服务> <命令...> 在容器内执行命令
   pull                  拉取中间件镜像
@@ -112,7 +113,7 @@ cmd_status() {
   echo
   echo "==> 异常汇总"
   local bad=0 svc cid state
-  for svc in "${MIDDLEWARE[@]}" "${GOIM_RPC[@]}" "${GOIM_APP[@]}" "${BUSINESS[@]}" "${ACCESS[@]}"; do
+  for svc in "${MIDDLEWARE[@]}" "${OBSERVABILITY[@]}" "${GOIM_RPC[@]}" "${GOIM_APP[@]}" "${BUSINESS[@]}" "${ACCESS[@]}"; do
     cid="$("${DC[@]}" ps -q "$svc" 2>/dev/null | head -n1 || true)"
     if [ -z "$cid" ]; then
       printf '  [--] %-20s 未运行\n' "$svc"
@@ -150,6 +151,7 @@ cmd_status() {
 
 cmd_list() {
   printf '中间件      : %s\n' "${MIDDLEWARE[*]}"
+  printf '可观测性    : %s\n' "${OBSERVABILITY[*]}"
   printf 'goim RPC    : %s\n' "${GOIM_RPC[*]}"
   printf 'goim 应用   : %s\n' "${GOIM_APP[*]}"
   printf 'business    : %s\n' "${BUSINESS[*]}"
@@ -245,7 +247,7 @@ cmd_upgrade_all() {
 cmd_health() {
   local fail=0 svc cid state
   echo "==> 健康巡检"
-  for svc in "${MIDDLEWARE[@]}" "${GOIM_RPC[@]}" "${GOIM_APP[@]}" "${BUSINESS[@]}" "${ACCESS[@]}"; do
+  for svc in "${MIDDLEWARE[@]}" "${OBSERVABILITY[@]}" "${GOIM_RPC[@]}" "${GOIM_APP[@]}" "${BUSINESS[@]}" "${ACCESS[@]}"; do
     cid="$("${DC[@]}" ps -q "$svc" 2>/dev/null | head -n1 || true)"
     if [ -z "$cid" ]; then
       printf '  [--] %-20s 未运行\n' "$svc"
@@ -364,9 +366,9 @@ cmd_expose() {
   local action="${1:-}"
   case "$action" in
     on)
-      echo "==> 临时暴露中间件端口（仅绑 127.0.0.1）"
+      echo "==> 临时暴露中间件与 jaeger 端口（仅绑 127.0.0.1）"
       "${DC[@]}" -f docker-compose.yml -f docker-compose.ops.yml up -d \
-        etcd redis mongo mysql kafka rustfs
+        etcd redis mongo mysql kafka rustfs jaeger
       echo
       echo "暴露端口一览："
       echo "  etcd   → 127.0.0.1:12379   容器 2379"
@@ -376,14 +378,17 @@ cmd_expose() {
       echo "  kafka  → 127.0.0.1:9092    容器 9092"
       echo "  rustfs S3 → 127.0.0.1:19000  容器 9000"
       echo "  rustfs 控制台 → 127.0.0.1:9001  容器 9001"
+      echo "  jaeger UI    → 127.0.0.1:16686 容器 16686"
+      echo "  jaeger OTLP  → 127.0.0.1:4317  容器 4317（本地程序直发 span 用）"
       echo
+      echo "Jaeger UI 隧道：ssh -N -L 16686:127.0.0.1:16686 <user>@<VM_IP>"
       echo "用完收回：bash scripts/ops.sh expose off"
       ;;
     off)
-      echo "==> 收回暴露端口（重建中间件容器，data/ 不丢）"
+      echo "==> 收回暴露端口（重建中间件与 jaeger 容器，data/ 不丢；jaeger 是内存存储，历史 trace 会清空）"
       # --wait / --timeout 用于等所有目标容器变成 healthy，避免 Kafka 等慢启动被 health 误报
       # Compose v2.20+ 才支持；用 shim 探测，不支持就降级为固定 sleep
-      local up_args=(-d --force-recreate etcd redis mongo mysql kafka rustfs)
+      local up_args=(-d --force-recreate etcd redis mongo mysql kafka rustfs jaeger)
       if "${DC[@]}" up --help 2>&1 | grep -q -- '--wait'; then
         up_args+=(--wait --timeout 120)
         if "${DC[@]}" up "${up_args[@]}"; then
@@ -392,7 +397,7 @@ cmd_expose() {
           echo "⚠️  等待健康检查超时（某服务 120s 内未变 healthy）；容器已重建完成，稍后 bash scripts/ops.sh health 再确认" >&2
         fi
       else
-        "${DC[@]}" up -d --force-recreate etcd redis mongo mysql kafka rustfs
+        "${DC[@]}" up -d --force-recreate etcd redis mongo mysql kafka rustfs jaeger
         echo "⚠️  当前 compose 不支持 --wait，sleep 10s 后再 bash scripts/ops.sh health 确认" >&2
         sleep 10
       fi
