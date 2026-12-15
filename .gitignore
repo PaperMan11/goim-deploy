@@ -1,8 +1,21 @@
 # 本地敏感文件与运行时数据
 .env
+.env.local
+.env.*.local
 data/
 backups/
+logs/
+*.log
+
+# TLS 证书与私钥（目录只保留占位文件）
 nginx/certs/*
 !nginx/certs/.gitkeep
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 工具与临时产物
 .trae/
 .screenshots/
+*.tmp
