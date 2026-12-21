@@ -1,0 +1,109 @@
+name: create-tag
+
+# 工作区统一发版的轻量版：只创建并推送 tag，不构建产物、不上传 Release。
+# 命名规则：goim-all-YYYY.MM.DD（前缀 + 日期），与各仓库手工打的工作区统一 tag 保持一致。
+# 安全约束：tag 已存在（本地或远端）时直接失败，绝不覆盖、绝不 force push。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "要创建的 tag 名；留空则使用 goim-all-<北京时间当天日期>，形如 goim-all-2026.12.21"
+        required: false
+        default: ""
+        type: string
+      ref:
+        description: "在哪个分支或提交上打 tag"
+        required: true
+        default: master
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: create-tag
+  cancel-in-progress: false
+
+jobs:
+  create-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 解析并校验 tag 名
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG}"
+          if [ -z "$tag" ]; then
+            tag="goim-all-$(TZ=Asia/Shanghai date +%Y.%m.%d)"
+          fi
+          # 只接受 goim-all-<四位年>.<两位月>.<两位日>，允许追加 -xxx 后缀用于补丁批次
+          if ! printf '%s' "$tag" | grep -Eq '^goim-all-[0-9]{4}\.[0-9]{2}\.[0-9]{2}(-[A-Za-z0-9.]+)?$'; then
+            echo "::error::tag 名不合法：${tag}；需形如 goim-all-2026.12.21"
+            exit 1
+          fi
+          if ! git check-ref-format "refs/tags/${tag}"; then
+            echo "::error::不是合法的 git tag 名：${tag}"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "本次将创建的 tag：${tag}（目标 ${GITHUB_SHA}）"
+
+      - name: 拒绝覆盖已存在的 tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" > /dev/null; then
+            echo "::error::本地已存在 tag ${TAG}。本 workflow 不覆盖已有 tag，请换一个批次名或人工处理。"
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            echo "::error::远端已存在 tag ${TAG}。本 workflow 不覆盖已有 tag，请换一个批次名或人工处理。"
+            exit 1
+          fi
+          echo "已确认 tag ${TAG} 在本地与远端均不存在。"
+
+      - name: 创建并推送 tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "工作区统一发版 ${TAG}"
+          # 不加 --force：若远端在此期间被他人创建同名 tag，push 会失败而不是覆盖
+          git push origin "refs/tags/${TAG}"
+
+      - name: 写入运行摘要
+        if: always()
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## 创建 tag：${JOB_STATUS}"
+            echo ""
+            if [ "$JOB_STATUS" = "success" ]; then
+              echo "| 项目 | 值 |"
+              echo "| --- | --- |"
+              echo "| tag | \`${TAG}\` |"
+              echo "| 提交 | \`${GITHUB_SHA}\` |"
+              echo "| 触发人 | @${GITHUB_ACTOR} |"
+              echo "| tag 列表 | ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tags |"
+            else
+              echo "未创建 tag${TAG:+（目标 tag：\`${TAG}\`）}，请查看上方失败步骤的日志。"
+              echo ""
+              echo "- tag 已存在：换一个批次名，或人工删除旧 tag 后重跑。"
+              echo "- 403 / permission denied：检查 Settings → Actions → General 的 Workflow permissions 是否允许读写。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
